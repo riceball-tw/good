@@ -1,0 +1,13 @@
+# Build and test output
+*.test
+*.out
+coverage.*
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+
+# The reference implementation being ported into this package. It is a separate
+# repository with its own history; see PLAN.md.
+/sunday-driver/

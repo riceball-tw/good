@@ -1,0 +1,295 @@
+# good — build plan
+
+`good` (goo driver): a fluent query builder that makes the native MongoDB Go driver v2 easy to use.
+
+Built by porting [`sunday-driver`](../sunday-driver) one feature slice at a time, reviewing each
+slice before it lands. Nothing is copied wholesale; every slice is read, judged, then written into
+`good` with its fixes already applied.
+
+- Package name: `good`. Import path `github.com/riceball-tw/good`.
+- Port method: feature slices, most-used capability first. Each slice ends green and usable.
+- Reference source: `../sunday-driver` (package `sunday`, 983 LOC, 4 files, tests passing).
+
+## Design principles (inherited, keep on purpose)
+
+1. **Embed, never wrap.** `Collection[T]` embeds `*mongo.Collection`, so every native method
+   survives. No capability is lost by adopting `good`.
+2. **The filter is readable bson.** `Query.Filter()` returns the `bson.M` a hand-writer would have
+   produced — `{"status": "active"}`, not `{"status": {"$eq": "active"}}`.
+3. **Nothing behind your back.** No soft deletes, no default scopes, no auto timestamps, no silent
+   operator fallbacks. An unknown operator is an error.
+4. **Deferred errors.** Build errors are recorded, surfaced by `Err()` and by every terminal method,
+   so the chain stays flat.
+5. **Caller options win.** Driver options passed to a terminal method are applied *after* the
+   query's own, so they override.
+6. **Escape hatches everywhere.** `$`-prefixed operator passthrough, `Raw()`, `Filter()`,
+   `Pipeline()`, the embedded collection.
+
+## Non-goals
+
+Not an ORM. No relations, no migrations, no model lifecycle, no struct-tag-driven behaviour, no
+connection management, no caching, no query result caching.
+
+---
+
+## Step 0 — repo prep (do before slice 1)
+
+| # | Action | Note |
+|---|---|---|
+| 0.1 | Decide the fate of `good/sunday-driver/` | Byte-identical copy of `../sunday-driver`, has its own `.git`, untracked. Recommend: **delete it**, read the original at `../sunday-driver` while porting. Keeping it means the reference drifts and `.gitignore` noise. |
+| 0.2 | Lower `go.mod` directive to `go 1.23` | Currently `go 1.26.5`. A library's directive is its **minimum**, so 1.26.5 forces every consumer onto 1.26.5. 1.23 is the true floor (`iter.Seq2`). mongo-driver v2 itself declares `go 1.19`. |
+| 0.3 | `go get go.mongodb.org/mongo-driver/v2@v2.8.0` | Produces `go.sum`. |
+| 0.4 | Add `.gitignore`, `LICENSE`, `Makefile` (or `taskfile`) with `vet`, `test`, `test-integration`, `lint` | Integration tests must be opt-in via env var, same as sunday-driver's `MONGO_URI` gate. |
+| 0.5 | First commit: empty scaffold | So every slice below is a reviewable diff against a real baseline. |
+| 0.6 | CI: GitHub Actions — `go vet`, `go test -race`, `go test` on a `mongo:8` service container | Add at 0.6 rather than at the end, so slices are verified as they land. |
+
+Rename map for the whole port: package `sunday` → `good`; error text prefix `"sunday: …"` →
+`"good: …"`; constructor `sunday.Coll[T]` → `good.Coll[T]`; doc examples updated in step 12.
+
+---
+
+## Slice order
+
+Ordered by how often a real caller touches the feature. Each slice is one commit, ships green, and
+is independently usable.
+
+| Slice | Capability | Source in `../sunday-driver` |
+|---|---|---|
+| 1 | Collection, Query, `Where` comparison operators, `All`/`One`, `Decode` | `sunday.go:43-100`, `query.go:15-111,264-323`, `filter.go:37-97,119-179` |
+| 2 | `Sort`, `Limit`, `Skip`, `Page`, `Select`, `Omit` | `query.go:196-262`, `filter.go:181-203` |
+| 3 | `ID`, `IDHex` | `query.go:131-156`, `filter.go:205-218` |
+| 4 | `Update` builder + write terminals | `update.go` (all), `query.go:454-544` |
+| 5 | `Count`, `Exists` | `query.go:325-365` |
+| 6 | String matching: `contains`, `starts with`, `ends with`, `like`, `regex` | `filter.go:73-117` |
+| 7 | Composition: `Raw`, `Or`, `$`-passthrough, array/meta operators | `query.go:106-129`, `filter.go:40-72` |
+| 8 | `Clone` (deep) | `query.go:44-56`, `filter.go:220-267` |
+| 9 | `Iter`, `Each` streaming | `query.go:367-429` |
+| 10 | `FindOneAndUpdate`, `FindOneAndDelete` | `query.go:546-594` |
+| 11 | `Pipeline`, `Aggregate`, `InsertAll` | `query.go:431-452`, `sunday.go:69-122` |
+| 12 | `String()`, README, demo, doc.go, release prep | `query.go:158-190`, `README.md`, `demo.md` |
+
+---
+
+## Slice detail
+
+### Slice 1 — core read path
+
+Ship: `good.Coll[T]`, `Collection.Query/Where`, `Query` struct, `NewQuery`, `Err`, `fail`, `Filter`,
+`Where` for `= != > >= < <= in nin`, `merge` with the `$and` fallback, `All`, `One`, `Decode`,
+`prepend`, errors `ErrBadOperator`, `ErrEmptyField`, `ErrNoCollection`.
+
+Review before writing:
+- `merge` (`filter.go:126-141`) is the subtlest code in the package. Confirm on paper: two
+  compatible operator docs on one field merge (`{"age": {"$gte": 18, "$lt": 65}}`); an equality, or
+  the same operator twice, falls to top-level `$and`; `andList` handles `nil`, `[]any`, `[]bson.M`
+  and a single non-slice value. Decide whether the `default: []any{v}` branch is reachable — if it
+  is only defensive, say so in a comment; if unreachable, drop it.
+- `Where` mutates and returns the same query. Confirm this is the documented contract, not an
+  accident (it is — see principle 4 and `Clone` in slice 8).
+- Files: split as `good.go` (Collection, Decode), `query.go` (Query + read), `filter.go` (operator
+  table, merge). Same shape as the source; it earned it.
+
+Tests: table-driven operator → expected `bson.M`; unknown operator errors; empty field errors;
+terminal on `NewQuery` returns `ErrNoCollection`; `Decode` returns non-nil empty slice (guards the
+JSON `null` bug); same-field merge and `$and` fallback.
+
+Integration: insert 3 docs, `All` with a filter, `One`, `mongo.ErrNoDocuments` on no match.
+
+### Slice 2 — result shaping
+
+Ship: `Sort` (compact `-field` spec, order preserved), `Skip`, `Limit`, `Page`, `Select`, `Omit`,
+`sortDoc`, `ErrMixedProjection`, and the `includes`/`excludes` projection state.
+
+Review: `Page` errors on both `page < 1` and `perPage < 1` (sunday-driver fixed the earlier
+asymmetry — keep both erroring). `Omit("_id")` is the one exclusion allowed alongside `Select`;
+verify the state machine allows exactly that and nothing more.
+
+Tests: `Sort("-a","+b","c")` → `{a:-1, b:1, c:1}` in order; empty and `"-"`-only specs error;
+`Select`+`Omit` mix errors both directions; `Omit("_id")` after `Select` is fine; `Page(2,10)` →
+skip 20 limit 10; `Page(0,10)` and `Page(1,0)` error.
+
+### Slice 3 — id lookup
+
+Ship: `ID` (24-hex string → `ObjectID`, everything else literal), `IDHex` (strict, errors on
+malformed), `objectID`, `ErrBadID`.
+
+Review — the one open design question worth re-deciding now, before users exist: `ID`'s hex
+heuristic is the package's **only** guess, and it contradicts principle 3. A collection with plain
+string `_id`s that happen to be 24 hex chars silently matches nothing. Three ways out:
+1. Keep `ID` + `IDHex` as sunday-driver does, document the sharp edge loudly. *(status quo)*
+2. Make `ID` literal-only and require `IDHex` for conversion. Principled, one more call for the
+   common web-handler case.
+3. Make the collection carry its key type: `good.Coll[User]` defaults to ObjectID keys,
+   `good.CollKey[User, string]` opts out. Most correct, most machinery.
+
+Pick one in the slice-3 commit message. Do not leave it undecided.
+
+Tests: 24-hex string converts; 23- and 25-char strings pass through; non-hex 24-char string passes
+through; `int` key passes through; `IDHex` errors on all malformed input and is reported by the
+terminal method.
+
+### Slice 4 — writes
+
+Ship: `Update` type with `Op`, `Set`, `SetOnInsert`, `Unset`, `Inc`, `Mul`, `Min`, `Max`, `Rename`,
+`CurrentDate`, `Push`, `AddToSet`, `Pull`, `PullAll`, `PopFirst`, `PopLast`, `each`; terminals
+`Update`, `UpdateOne`, `Upsert`, `Replace`, `Delete`, `DeleteOne`.
+
+Review:
+- `Update` is `bson.M` under the hood so callers can write `u["$bit"] = …`. Confirm the doc says so.
+- `Op` on a nil `Update` returns a new map — but the receiver copy means `var u good.Update; u.Set(…)`
+  discards the assignment unless the return value is used. Either make `Op` panic-free and clearly
+  documented as return-value-only, or make `Update` a struct with a pointer receiver. **Decide.**
+  Current package-level constructors (`Set`, `Inc`, `Push`, …) already dodge this; the exported
+  method on a nil map is the trap.
+- `each` collapses a single value: `Push("tags","a")` → `{"tags":"a"}`, two values → `$each`. Correct,
+  but note `Push("tags", []string{"a","b"})` pushes one array element. Document.
+- **Carry-over issue (sunday-driver REVIEW #6):** sort is passed on `UpdateOne` and `Replace`, but
+  not on `Update` (many) or `DeleteOne`. MongoDB has no sort on `updateMany`; `deleteOne` has none
+  either. Sunday-driver's doc comments already say this. Verify against the v2 driver's
+  `options.DeleteOneOptions` at port time and make the doc comment state the reason, not just the
+  fact.
+
+Tests: each builder op → expected doc; two `Set` calls merge into one `$set`; raw operator
+assignment survives; `Upsert` sets upsert true and caller options still win.
+
+Integration: `UpdateOne` then read back; `Upsert` inserts when nothing matches; `Delete` count;
+`Replace` drops absent fields.
+
+### Slice 5 — count and exists
+
+Ship: `Count` (honours skip+limit), `Exists` (`_id`-only projection, honours skip, ignores limit).
+
+Review — **carry-over issue (REVIEW #7):** `Exists` and `Count` answer subtly different questions on
+a paginated query. Sunday-driver documents it. Decide whether that is good enough or whether
+`Exists` should ignore skip too ("does anything match at all") and paging-aware existence should be
+`Count() > 0`. State the choice in the doc comment either way.
+
+Tests: `Count` with skip/limit; `Exists` true/false; `Exists` maps `mongo.ErrNoDocuments` to
+`(false, nil)` and any other error to `(false, err)`.
+
+### Slice 6 — string matching
+
+Ship: `contains`, `starts with`/`startswith`, `ends with`/`endswith`, `like`, `regex`, `str`, `like`
+translation.
+
+Review: the safety story is the point of this slice. `contains`/`starts with`/`ends with`/`like`
+quote regex metacharacters and force `$options: "i"` — safe to build from a search box. `regex` is
+raw, no injected flags (sunday-driver fixed this; keep it raw), and its doc comment must say "never
+hand this user input; for flags pass `bson.Regex{Pattern: p, Options: "i"}`".
+
+Tests: `contains(".*")` produces the quoted literal, not a wildcard; `like("%bo_b%")` → `^.*bo.b.*$`
+with the `b` literal; `regex` output has no `$options` key; anchors on starts/ends.
+
+### Slice 7 — composition
+
+Ship: `Raw`, `Or`, `$`-prefixed passthrough, and the remaining operators `all`, `size`, `exists`,
+`type`, `mod`, `elemMatch`/`elem match`.
+
+Review: `Or(A,B).Or(C,D)` must compose as `(A∨B) ∧ (C∨D)`, not overwrite — that works today only
+because `merge` pushes the second `$or` into `$and`. Add a test that pins this behaviour by name so
+a future `merge` refactor cannot break it silently. Also decide whether `Nor`/`Not`/`And(...)`
+belong here for symmetry (cheap to add, currently absent).
+
+Tests: double `Or`; `Raw` merges rather than replaces; `$near` passthrough; each remaining operator.
+
+### Slice 8 — Clone
+
+Ship: `Clone`, `deepCopy`.
+
+Review: this was sunday-driver's one critical bug (shallow copy let a clone mutate its base through
+shared nested operator docs) and is already fixed there. Port the fixed version **with its
+regression tests**, and keep the comment explaining that leaf values are deliberately shared —
+`merge` only ever writes into containers `good` itself built.
+
+Tests: base unchanged after clone is extended on the same field with a second comparison operator;
+deep independence through `bson.M` → `bson.M`, `bson.A`, `[]bson.M`, `bson.D`; `sort`/`proj` slices
+independent (append on the clone must not clobber the base's backing array).
+
+### Slice 9 — streaming
+
+Ship: `Iter` (`iter.Seq2[T, error]`), `Each`.
+
+Review: cursor closes on `break` (deferred close inside the `yield` loop), decode errors terminate
+the sequence, `cur.Err()` is surfaced after the loop. Confirm a `check()` failure yields exactly one
+`(zero, err)` pair and stops.
+
+Tests: full walk; `break` mid-walk (assert no cursor leak via server `currentOp` or at minimum that
+`Close` ran); error path with `NewQuery`; `Each` stops at the first `fn` error and returns it.
+
+### Slice 10 — atomic find-and-modify
+
+Ship: `FindOneAndUpdate` (defaults `ReturnDocument: After`), `FindOneAndDelete`. Both pass sort and
+projection.
+
+Review: the `After` default is a deliberate deviation from the driver's `Before`. Keep it — it is
+what callers want — and document that `options.FindOneAndUpdate().SetReturnDocument(options.Before)`
+overrides it (which works because of `prepend`).
+
+Integration: the job-claiming race — N goroutines claiming from a queue of M pending docs, assert
+exactly M claims and no double-claim.
+
+### Slice 11 — aggregation bridge
+
+Ship: `Pipeline()`, `Aggregate[R]`, `InsertAll`.
+
+Review: `Pipeline` emits `$match → $sort → $skip → $limit → $project`. Verify that order is right
+for a `$match` that carries into `$group` (it is; `$project` last means a projection cannot hide a
+field a later stage needs — decide whether that is a footgun worth a doc note).
+
+Tests: `Pipeline` carries all five stages, omits absent ones, and preserves order.
+Integration: `$group` through `Aggregate[row]`.
+
+### Slice 12 — docs and release
+
+- `doc.go` with the package overview (port from `sunday.go:1-28`, retitled).
+- `README.md` rewritten for `good`. **Do not copy sunday-driver's stale claims:** it advertised
+  "around 700 lines" for a 983-line package and "Go 1.23+" against a `go 1.26.5` directive. State
+  the real numbers, generated at release time.
+- `demo.md`: the 17 side-by-side raw-driver-vs-`good` comparisons are the best selling document in
+  sunday-driver. Port it, and re-verify every snippet compiles by keeping the compile-checked
+  `example_test.go` in sync.
+- `REVIEW.md` in `good` starts empty. Sunday-driver's is half-stale (items 1–5 and 10 are already
+  fixed in its code); do not port it — the per-slice reviews above replace it.
+- Tag `v0.1.0`.
+
+---
+
+## Carry-over issue ledger
+
+Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
+
+| Source issue | Status | Handled in |
+|---|---|---|
+| `Clone` shallow copy corrupts base | Fixed upstream | Slice 8 (port fix + tests) |
+| `ID` hex heuristic guesses | Fixed upstream via `IDHex`; heuristic remains | Slice 3 (re-decide) |
+| `regex` injected `$options:"i"` | Fixed upstream | Slice 6 (keep raw) |
+| `Page` asymmetry | Fixed upstream | Slice 2 |
+| `Select`/`Omit` mixing unvalidated | Fixed upstream | Slice 2 |
+| Empty field name unvalidated | Fixed upstream | Slice 1 |
+| Sort inconsistent across write terminals | Open (documented only) | Slice 4 (verify + explain why) |
+| `Exists` vs `Count` paging semantics | Open (documented only) | Slice 5 (decide) |
+| README LOC claim stale | Open | Slice 12 |
+| `go` directive too high for a library | Open | Step 0.2 |
+| `Update.Op` on a nil map receiver | Not previously raised | Slice 4 (decide) |
+
+## Verification bar — every slice
+
+1. `go vet ./...` clean.
+2. `go test -race ./...` green; new behaviour has a test that fails without the change.
+3. `go test` with `MONGO_URI` set — integration green, for slices that touch the server.
+4. Public API has doc comments; every exported symbol says what it does *and* what it refuses to do.
+5. One commit per slice, message names the decision made (if any).
+
+## Phase 2 backlog — pick before slice 12 ships
+
+Not planned in detail yet. Candidates, roughly by value:
+
+- **Aggregation builder** — fluent `$group`/`$lookup`/`$unwind`/`$facet` on top of `Pipeline()`,
+  typed through `Aggregate[R]`. The largest gap versus a real ORM, and the natural next layer.
+- **Bulk write** — typed `BulkWrite` where models are built from `Query` + `Update` pairs.
+- **Transactions** — `WithTransaction` wrapper that threads the session context so a `Query` inside
+  the callback uses it without the caller re-plumbing ctx.
+- **Index helpers** — declarative `EnsureIndexes` from a spec list; collection creation with
+  validators.
+- **Typed field names** — codegen or a `Field[T]` helper so `Where("agee", ...)` becomes a compile
+  error instead of a query that matches nothing. Highest safety payoff, highest cost.
