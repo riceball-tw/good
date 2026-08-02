@@ -244,9 +244,14 @@ Integration: `$group` through `Aggregate[row]`.
 ### Slice 12 — docs and release
 
 - `doc.go` with the package overview (port from `sunday.go:1-28`, retitled).
-- `README.md` rewritten for `good`. **Do not copy sunday-driver's stale claims:** it advertised
-  "around 700 lines" for a 983-line package and "Go 1.23+" against a `go 1.26.5` directive. State
-  the real numbers, generated at release time.
+- `README.md` grows with each slice — it documents only what is implemented, never what is planned.
+  **Do not copy sunday-driver's stale claims:** it advertised "around 700 lines" for a 983-line
+  package and "Go 1.23+" against a `go 1.26.5` directive. Cite no line count at all, or generate it
+  at release time.
+- `String()` must render with **sorted** keys. Printing a `bson.M` uses the driver's Extended JSON
+  in Go map order, which differs run to run (measured: 8 distinct renderings of one 4-key filter in
+  200 calls), so an unsorted `String()` cannot be asserted on and reads differently in every log
+  line. `example_test.go` already sorts via `encoding/json` for this reason.
 - `demo.md`: the 17 side-by-side raw-driver-vs-`good` comparisons are the best selling document in
   sunday-driver. Port it, and re-verify every snippet compiles by keeping the compile-checked
   `example_test.go` in sync.
@@ -288,6 +293,16 @@ test each shape. Shipping the wider version now would have shipped untestable co
 `Select` and paging arrive, so caller options pass straight through and the helper would be dead
 code.
 
+**Slice 1, `in`/`nin` values unvalidated.** `cond` passes the value through blind, so
+`Where("role", "in", "admin")` builds `{"$in": "admin"}` — a filter the server rejects at runtime,
+not the build chain. This is accepted for slice 1: value *semantics* can never be build-time checked
+(driver has no schema), and the only build-time win is *kind* enforcement via generics. If a later
+slice wants that, the shape is typed methods that constrain the value to a slice — `WhereIn[E any]`
+and `WhereNin[E any]` taking `[]E` make `WhereIn("role", "admin")` a compile error, at the cost of
+adding two methods. (Per-op methods like `Gt` would buy operator-typo compile checks too, but they
+redesign the whole API and are off the table.) Decision to revisit when slicing `Where`'s operator
+surface.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -307,6 +322,7 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 | `Update.Op` on a nil map receiver | Not previously raised | Slice 4 (decide) |
 | Doubled `sunday: ` prefix in wrapped errors | Not previously raised | Fixed in slice 1 |
 | `andList` drops branches when `$and` is a `bson.A` | Not previously raised | Slice 7 (`Raw` makes it reachable) |
+| `bson.M`'s own rendering has non-deterministic key order | Not previously raised | Slice 12 (`String()` must sort keys to be assertable) |
 
 ## Verification bar — every slice
 
