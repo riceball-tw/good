@@ -55,7 +55,7 @@ is independently usable.
 
 | Slice | Capability | Source in `../sunday-driver` |
 |---|---|---|
-| 1 | Collection, Query, `Where` comparison operators, `All`/`One`, `Decode` | `sunday.go:43-100`, `query.go:15-111,264-323`, `filter.go:37-97,119-179` |
+| 1 | Collection, Query, `Where` comparison operators, `All`/`One`, `Decode`, `InsertAll` | `sunday.go:43-100`, `query.go:15-111,264-323`, `filter.go:37-97,119-179` |
 | 2 | `Sort`, `Limit`, `Skip`, `Page`, `Select`, `Omit` | `query.go:196-262`, `filter.go:181-203` |
 | 3 | `ID`, `IDHex` | `query.go:131-156`, `filter.go:205-218` |
 | 4 | `Update` builder + write terminals | `update.go` (all), `query.go:454-544` |
@@ -65,7 +65,7 @@ is independently usable.
 | 8 | `Clone` (deep) | `query.go:44-56`, `filter.go:220-267` |
 | 9 | `Iter`, `Each` streaming | `query.go:367-429` |
 | 10 | `FindOneAndUpdate`, `FindOneAndDelete` | `query.go:546-594` |
-| 11 | `Pipeline`, `Aggregate`, `InsertAll` | `query.go:431-452`, `sunday.go:69-122` |
+| 11 | `Pipeline`, `Aggregate` | `query.go:431-452`, `sunday.go:102-122` |
 | 12 | `String()`, README, demo, doc.go, release prep | `query.go:158-190`, `README.md`, `demo.md` |
 
 ---
@@ -74,9 +74,11 @@ is independently usable.
 
 ### Slice 1 — core read path
 
-Ship: `good.Coll[T]`, `Collection.Query/Where`, `Query` struct, `NewQuery`, `Err`, `fail`, `Filter`,
-`Where` for `= != > >= < <= in nin`, `merge` with the `$and` fallback, `All`, `One`, `Decode`,
-`prepend`, errors `ErrBadOperator`, `ErrEmptyField`, `ErrNoCollection`.
+**Done** — see the decisions log below.
+
+Ship: `good.Coll[T]`, `Collection.Query/Where`, `InsertAll`, `Query` struct, `NewQuery`, `Err`,
+`Filter`, `Where` for `= != > >= < <= in nin`, `merge` with the `$and` fallback, `All`, `One`,
+`Decode`, errors `ErrBadOperator`, `ErrEmptyField`, `ErrNoCollection`.
 
 Review before writing:
 - `merge` (`filter.go:126-141`) is the subtlest code in the package. Confirm on paper: two
@@ -254,6 +256,38 @@ Integration: `$group` through `Aggregate[row]`.
 
 ---
 
+## Decisions log
+
+Recorded as each slice lands, so a later slice cannot silently contradict an earlier one.
+
+**Step 0.** `go.mod` says `go 1.23`, verified: a file using `iter.Seq2` plus the driver's `bson`,
+`mongo` and `options` packages builds and vets clean. sunday-driver's README claim that the driver's
+dependency graph forces 1.25 was an artifact of tidying under Go 1.26.5 — that resolves
+`golang.org/x/crypto v0.54.0`; under a `go 1.23` directive the same driver version resolves
+`v0.33.0`, which needs only 1.23.
+
+**Slice 1, error text.** Sentinel errors carry no `"good: "` prefix; the wrapper adds exactly one,
+along with the call that failed: `good: Where("age", "bogus"): unknown operator "bogus"`.
+sunday-driver put the prefix in *both* the sentinel and the wrapper, so its messages read
+`sunday: Where("age", "bogus"): sunday: unknown operator "bogus"`. `check()` wraps
+`ErrNoCollection` for the same reason. Consequence: printing a bare sentinel gives an unqualified
+sentence, which is the accepted trade — every error a caller actually receives is wrapped.
+
+**Slice 1, `InsertAll` pulled forward from slice 11.** Inserting is part of the most-used path (and
+every integration test needs it to seed), so it ships with the core rather than with the aggregation
+bridge.
+
+**Slice 1, `andList` kept minimal.** Only `merge` writes `$and` today, always as `[]any`, so the
+shape switch has just `nil` / `[]any` / one defensive default that keeps an unknown shape as a
+single branch rather than dropping it. Slice 7 introduces `Raw`, which lets a caller supply `$and`
+as `bson.A` or `[]bson.M` — note that `bson.A` is a *named* type and will **not** match a
+`case []any`, so slice 7 must widen this function (reflection over slice kinds is the tidy way) and
+test each shape. Shipping the wider version now would have shipped untestable code.
+
+**Slice 1, `prepend` deferred to slice 2.** `All`/`One` have no options of their own until `Sort`,
+`Select` and paging arrive, so caller options pass straight through and the helper would be dead
+code.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -271,6 +305,8 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 | README LOC claim stale | Open | Slice 12 |
 | `go` directive too high for a library | Open | Step 0.2 |
 | `Update.Op` on a nil map receiver | Not previously raised | Slice 4 (decide) |
+| Doubled `sunday: ` prefix in wrapped errors | Not previously raised | Fixed in slice 1 |
+| `andList` drops branches when `$and` is a `bson.A` | Not previously raised | Slice 7 (`Raw` makes it reachable) |
 
 ## Verification bar — every slice
 

@@ -1,0 +1,97 @@
+package good
+
+import (
+	"fmt"
+	"maps"
+	"strings"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// cond turns one (operator, value) pair into the value that goes under a field
+// key. Equality returns the value itself, so the filter reads the way you would
+// have written it by hand: {"status": "active"}, not {"status": {"$eq": ...}}.
+func cond(op string, value any) (any, error) {
+	switch strings.ToLower(strings.TrimSpace(op)) {
+	case "=", "==", "eq":
+		return value, nil
+	case "!=", "<>", "ne":
+		return bson.M{"$ne": value}, nil
+	case ">", "gt":
+		return bson.M{"$gt": value}, nil
+	case ">=", "gte":
+		return bson.M{"$gte": value}, nil
+	case "<", "lt":
+		return bson.M{"$lt": value}, nil
+	case "<=", "lte":
+		return bson.M{"$lte": value}, nil
+	case "in":
+		return bson.M{"$in": value}, nil
+	case "nin", "not in":
+		return bson.M{"$nin": value}, nil
+	default:
+		return nil, fmt.Errorf("%w %q", ErrBadOperator, op)
+	}
+}
+
+// merge adds {field: value} to m, keeping whatever is already there.
+//
+// Two conditions on one field share an operator document when they can
+// ({"age": {"$gte": 18, "$lt": 65}}); when they cannot — an equality, or the
+// same operator twice — the newcomer goes into a top-level $and instead.
+// Merging blindly would drop one of them, which reads as a working query
+// returning the wrong rows.
+func merge(m bson.M, field string, value any) {
+	prev, exists := m[field]
+	if !exists {
+		m[field] = value
+		return
+	}
+
+	prevDoc, prevOK := prev.(bson.M)
+	newDoc, newOK := value.(bson.M)
+	if prevOK && newOK && isOperatorDoc(prevDoc) && isOperatorDoc(newDoc) && !overlaps(prevDoc, newDoc) {
+		maps.Copy(prevDoc, newDoc)
+		return
+	}
+
+	m["$and"] = append(andList(m), bson.M{field: value})
+}
+
+// isOperatorDoc reports whether every key in d is a $-operator, which is what
+// makes d safe to merge another condition into. A document of plain field names
+// is a value to match exactly, and merging into it would change its meaning.
+func isOperatorDoc(d bson.M) bool {
+	if len(d) == 0 {
+		return false
+	}
+	for k := range d {
+		if !strings.HasPrefix(k, "$") {
+			return false
+		}
+	}
+	return true
+}
+
+func overlaps(a, b bson.M) bool {
+	for k := range b {
+		if _, ok := a[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// andList returns the existing $and branches, ready to append to. Nothing in
+// this package writes $and in any shape other than []any, and an unrecognised
+// shape is kept as a single branch rather than dropped.
+func andList(m bson.M) []any {
+	switch v := m["$and"].(type) {
+	case nil:
+		return nil
+	case []any:
+		return v
+	default:
+		return []any{v}
+	}
+}
