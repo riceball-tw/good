@@ -53,6 +53,74 @@ func Example() {
 	log.Printf("%d adults", len(adults))
 }
 
+// Coll pairs a driver collection with the type its documents decode into. The
+// driver collection is embedded, so nothing it offers is taken away: Indexes,
+// Watch, Aggregate and the rest are still reached through the same value.
+func ExampleColl() {
+	users := good.Coll[User](db.Collection("users"))
+
+	// Added by this package, because it needs to know about User.
+	adults, err := users.Where("age", ">=", 18).All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Still the driver's, untouched.
+	total, err := users.CountDocuments(ctx, bson.M{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("%d adults of %d users", len(adults), total)
+}
+
+// Query starts from an empty filter, which matches every document. It is the
+// way to reach a terminal method without a condition.
+func ExampleCollection_Query() {
+	users := good.Coll[User](db.Collection("users"))
+
+	everyone, err := users.Query().All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(len(everyone))
+}
+
+// Where on a collection is shorthand for Query().Where(...), so the common case
+// starts one call shorter.
+func ExampleCollection_Where() {
+	users := good.Coll[User](db.Collection("users"))
+
+	admins, err := users.Where("tags", "in", []string{"admin"}).All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(len(admins))
+}
+
+// InsertAll takes a typed slice. The driver's InsertMany takes []any, which
+// means a conversion loop at every call site; this does it once, inside.
+func ExampleCollection_InsertAll() {
+	users := good.Coll[User](db.Collection("users"))
+
+	res, err := users.InsertAll(ctx, []User{
+		{Name: "Ada", Age: 36, Email: "ada@example.com"},
+		{Name: "Grace", Age: 45, Email: "grace@example.com"},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("inserted %d", len(res.InsertedIDs))
+}
+
+// Inserting nothing is not quietly reported as success: an empty slice is
+// rejected by the driver, and that error is what comes back.
+func ExampleCollection_InsertAll_empty() {
+	users := good.Coll[User](db.Collection("users"))
+
+	_, err := users.InsertAll(ctx, nil)
+	log.Print(errors.Is(err, mongo.ErrEmptySlice)) // true
+}
+
 // Conditions are joined with AND, and equality is a bare value rather than
 // {"$eq": ...}.
 func ExampleQuery_Where() {
@@ -83,6 +151,72 @@ func ExampleQuery_Where_repeated() {
 
 	fmt.Println(show(q.Filter()))
 	// Output: {"$and":[{"age":{"$gt":21}}],"age":{"$gt":18}}
+}
+
+// The full operator set: =, !=, >, >=, <, <=, in, nin. Case and surrounding
+// spaces are forgiven, and gt/gte/lt/lte/ne/eq work as words.
+func ExampleQuery_Where_operators() {
+	q := good.NewQuery[User]().
+		Where("status", "!=", "deleted").
+		Where("tags", "in", []string{"admin", "ops"}).
+		Where("role", "nin", []string{"banned"}).
+		Where("age", "GTE", 18) // case and spaces forgiven
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"age":{"$gte":18},"role":{"$nin":["banned"]},"status":{"$ne":"deleted"},"tags":{"$in":["admin","ops"]}}
+}
+
+// A blank field name is an error rather than a query the server would accept
+// and match nothing with.
+func ExampleQuery_Where_emptyField() {
+	q := good.NewQuery[User]().Where("   ", "=", 18)
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrEmptyField))
+	// Output:
+	// good: Where(op "="): empty field name
+	// true
+}
+
+// Filter returns the bson.M built so far — for a log line, a test assertion, or
+// a driver call this package does not wrap.
+//
+// It is the query's own map, not a copy: writing to it changes the query.
+func ExampleQuery_Filter() {
+	q := good.NewQuery[User]().Where("age", ">=", 18)
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"age":{"$gte":18}}
+}
+
+// Filter hands a query off to a driver call this package has no method for.
+func ExampleQuery_Filter_driver() {
+	users := good.Coll[User](db.Collection("users"))
+
+	q := users.Where("age", ">=", 18)
+	if q.Err() != nil {
+		log.Fatal(q.Err())
+	}
+
+	n, err := users.CountDocuments(ctx, q.Filter())
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("%d adults", n)
+}
+
+// All decodes every match. The result is never nil, so an empty match encodes
+// as [] rather than null.
+func ExampleQuery_All() {
+	users := good.Coll[User](db.Collection("users"))
+
+	adults, err := users.Where("age", ">=", 18).All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, u := range adults {
+		log.Print(u.Name)
+	}
 }
 
 // An operator this package does not know is an error, never a fallback to
@@ -163,4 +297,17 @@ func ExampleDecode() {
 		log.Fatal(err)
 	}
 	log.Print(len(found))
+}
+
+// A nil cursor with no error is reported rather than read back as an empty
+// result: the driver returns one or the other, never neither, so that pairing
+// is a caller mistake.
+func ExampleDecode_nilCursor() {
+	_, err := good.Decode[User](context.Background(), nil, nil)
+
+	fmt.Println(err)
+	fmt.Println(errors.Is(err, good.ErrNilCursor))
+	// Output:
+	// good: Decode: nil cursor
+	// true
 }
