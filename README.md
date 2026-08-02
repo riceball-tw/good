@@ -1,23 +1,175 @@
-# good
+# Goo Driver
 
-A fluent query builder for the official MongoDB Go driver v2 that stays out of the way.
+> Better DX on top of the official MongoDB Go driver v2. Same driver, fewer footguns. With fluent builder pattern like API
 
-`good` is not an ORM and not a wrapper. A `Collection` **embeds** `*mongo.Collection`, so every
-native method is still there. A query compiles to an ordinary `bson.M` you can print. Every terminal
-method forwards driver options. What it removes is the chore — cursor decoding, options structs, and
-nested `bson.M` for operators.
+```go
+// Official MongoDB Go driver
+cur, err := coll.Find(ctx, bson.M{"age": bson.M{"$gte": 18}, "status": "active"})
+if err != nil {
+    return err
+}
+defer cur.Close(ctx)
+adults := []User{}
+if err := cur.All(ctx, &adults); err != nil {
+    return err
+}
+
+// Goo Driver
+adults, err := users.Where("age", ">=", 18).Where("status", "=", "active").All(ctx)
+```
+
+## Common footguns (And how goo avoids them)
+
+### 1. The missing `$` that returns zero rows, silently
+
+```go
+// Should be coll.Find(ctx, bson.M{"age": bson.M{"$gte": 18}})
+// no error. no rows. ever.
+coll.Find(ctx, bson.M{"age": bson.M{"gte": 18}})
+```
+
+A filter document whose keys are not operators is an *exact subdocument match*. This query looks for
+users whose `age` field literally equals `{gte: 18}`. Mongo accepts it, the driver accepts it, your
+tests pass if the fixture happens to be empty, and the endpoint returns `[]` in production.
+
+`good` has one place operators can be spelled, and an unknown one is an error — never a fallback to
+equality:
+
+```go
+q := users.Where("age", "gtee", 18)
+q.Err() // good: Where("age", "gtee"): unknown operator "gtee"
+```
+
+The same error comes back from the terminal method(like `Find` or `FindOne`...), so you cannot run the query by forgetting to
+check.
+
+### 2. `null` in your JSON response
+
+```go
+var out []User
+cur.All(ctx, &out)     // no match → out is still nil
+json.Marshal(out)      // "null", not "[]"
+```
+
+Every frontend that does `data.map(...)` breaks on this. The fix is `out := []User{}` — remembered at
+every single call site, forever, by everyone on the team.
+
+```go
+out, err := users.Query().All(ctx)
+json.Marshal(out)      // "[]"
+```
+
+`All` and `Decode` never return a nil slice. There is no call site to remember.
+
+### 3. Two layers, one field, one condition silently gone
+
+Your middleware narrows a query by tenant. Your handler narrows it by age. They meet on a `bson.M`:
+
+```go
+filter := bson.M{"age": bson.M{"$gte": 18}}   // set by one layer
+
+filter["age"] = bson.M{"$lt": 65}             // set by another. $gte is gone.
+```
+
+No error, no panic, a working query that returns the wrong rows. Avoiding it means every layer has to
+know what every other layer already put in the map.
+
+```go
+users.Where("age", ">=", 18).Where("age", "<", 65)
+// {"age": {"$gte": 18, "$lt": 65}}
+```
+
+Conditions that can share an operator document do. Conditions that cannot — an equality, or the same
+operator twice — go into a top-level `$and`:
+
+```go
+users.Where("age", ">", 18).Where("age", ">", 21)
+// {"age": {"$gt": 18}, "$and": [{"age": {"$gt": 21}}]}
+```
+
+Both read as what they mean. **Nothing is ever dropped**, and no layer needs to know about the others.
+This is the one that matters most in a codebase with permission scoping.
+
+### 4. Six lines just to decode one query result
+
+Right now, every time you read from the database, you write the same six steps: find the data, check for an error, remember to close the cursor later, allocate memory, read the data in, check for errors again.
+
+That's six lines of boilerplate for what is really just "get me this one thing." And it repeats everywhere in the code. Worse, if you ever forget to write `defer cur.Close(ctx), nothing breaks right away — but under real traffic, those unclosed cursors pile up and eventually cause problems.
+
+```go
+adults, err := users.Where("age", ">=", 18).All(ctx)
+```
+
+One line. One error check. The cursor gets closed automatically — you don't have to think about it.
+If you're using the raw driver instead of the query builder, it's still simple:
+
+```go
+cur, err := users.Find(ctx, bson.M{"name": "Eve"})
+found, err := good.Decode[User](ctx, cur, err)   // pass the error straight in, no extra check needed
+```
+
+### 5. The `[]any` copy loop, at every insert site
+
+In Mongo driver v1 `InsertMany` takes `[]any`, and Go will not convert `[]User` to it, so you gotta convert it manually:
+
+```go
+docs := []User{{Name: "Ada"}, {Name: "Bob"}}
+anys := make([]any, len(docs))
+for i := range docs {
+    anys[i] = docs[i]
+}
+_, err := coll.InsertMany(ctx, anys)
+```
+
+In Goo Driver, the loop is written once, inside the package, instead of once per call site.
+
+```go
+_, err := users.InsertAll(ctx, []User{{Name: "Ada"}, {Name: "Bob"}})
+```
+
+### 6. A filter you cannot test without a database
+
+The filter your handler builds inline is the part most likely to be wrong. Testing it means exporting
+a buildFilter helper you wouldn't otherwise need, or spinning up a Mongo container just to assert on
+rows instead of the query itself.
+
+```go
+func TestSearchFilter(t *testing.T) {
+    q := good.NewQuery[User]().Where("age", ">=", 18).Where("status", "=", "active")
+
+    want := bson.M{"age": bson.M{"$gte": 18}, "status": "active"}
+    if !reflect.DeepEqual(q.Filter(), want) {
+        t.Errorf("got %v, want %v", q.Filter(), want)
+    }
+}
+```
+
+No server, no container, no mock. `NewQuery` builds a collection-less query; `Filter()` hands back the
+`bson.M`. Running it returns `ErrNoCollection` instead of panicking.
+
+## "Why not just use the driver?"
+
+Goo Driver IS MongoDB Go driver extended with a fluent builder API. You are. That is the point of the design, and it is what separates this from an ORM:
+
+| The usual worry | Here |
+|---|---|
+| A wrapper hides driver features | `Collection[T]` **embeds** `*mongo.Collection`. `users.Indexes()`, `users.Watch()`, `users.BulkWrite()`, `users.Drop()` — all present, unchanged. |
+| I lose driver options | Every terminal method takes them: `users.Query().All(ctx, options.Find().SetLimit(20))`. Same builders, same package. Yours are applied last, so they win. |
+| I can't see the query it sent | `q.Filter()` is the `bson.M`. Print it, log it, assert on it, or pass it to any driver call. |
+| It does things behind my back | No soft deletes, no default scopes, no automatic timestamps, no operator guessed from a typo, no reflection, no struct tag magic. |
+| New error vocabulary to learn | `One` returns the driver's own `mongo.ErrNoDocuments`. Empty insert returns the driver's `mongo.ErrEmptySlice`. |
+| Ripping it out later | `Filter()` gives you the `bson.M` and the embedded collection gives you the calls. Removal is mechanical, not a rewrite. |
+| Another dependency tree | One require: the driver you already have. Nothing else. |
+
+Adopting it is one line per collection, and it composes with driver code you have already written:
 
 ```go
 users := good.Coll[User](db.Collection("users"))
-
-adults, err := users.
-    Where("age", ">=", 18).
-    Where("status", "=", "active").
-    All(ctx) // []User
 ```
 
-The surface documented below is the whole package. Every snippet under [The API](#the-api) is
-compiled by `example_test.go`, so the documentation cannot silently drift from the code.
+Everything not on the list of six is still yours to write however you like.
+
+---
 
 ## Install
 
@@ -25,13 +177,7 @@ compiled by `example_test.go`, so the documentation cannot silently drift from t
 go get github.com/riceball-tw/good
 ```
 
-```go
-import "github.com/riceball-tw/good"
-```
-
 Requires Go 1.23 or newer and `go.mongodb.org/mongo-driver/v2`.
-
-## Getting started
 
 ```go
 package main
@@ -63,7 +209,6 @@ func main() {
     }
     defer client.Disconnect(ctx)
 
-    // One line turns a driver collection into a typed one.
     users := good.Coll[User](client.Database("app").Collection("users"))
 
     if _, err := users.InsertAll(ctx, []User{
@@ -81,36 +226,31 @@ func main() {
 }
 ```
 
-## The API
+---
+
+## The whole API
+
+That heading is literal. This is all of it — two types, eleven functions and methods, five sentinel
+errors — and every snippet below has a compiled counterpart in `example_test.go`, so the documentation
+cannot silently drift from the code.
 
 ### `Coll` — a typed collection
 
 ```go
 users := good.Coll[User](db.Collection("users"))
-```
 
-`good.Collection[T]` embeds `*mongo.Collection`. `users.InsertOne`, `users.Indexes()`,
-`users.Watch`, `users.Drop` — every driver method is untouched and available. The methods `good`
-adds are only the ones that need to know about `T`.
-
-Two ways to start a query:
-
-```go
-users.Query()                    // matches every document
+users.Query()                    // a query matching every document
 users.Where("age", ">=", 18)     // shorthand for users.Query().Where(...)
 ```
 
-### `Where` — conditions
-
-Conditions are joined with AND:
+### `Where` — conditions, joined with AND
 
 ```go
 users.Where("age", ">=", 18).Where("status", "=", "active")
 // {"age": {"$gte": 18}, "status": "active"}
 ```
 
-Equality produces a bare value, exactly as you would have written the filter by hand — not
-`{"$eq": ...}`.
+Equality produces a bare value, exactly as you would have written it by hand — not `{"$eq": ...}`.
 
 | Operator | Aliases | Produces |
 |---|---|---|
@@ -123,7 +263,8 @@ Equality produces a bare value, exactly as you would have written the filter by 
 | `in` | | `$in` |
 | `nin` | `not in` | `$nin` |
 
-Operator case and surrounding spaces are forgiven: `"  GTE "` is `>=`.
+Operator case and surrounding spaces are forgiven: `"  GTE "` is `>=`. An operator not on this table is
+an error.
 
 Field names are used exactly as given, so dotted paths reach into subdocuments:
 
@@ -132,97 +273,47 @@ users.Where("address.city", "=", "Taipei")
 // {"address.city": "Taipei"}
 ```
 
-Two names are refused: one that is blank or only spaces (`good.ErrEmptyField`), and one beginning
-with `$` (`good.ErrReservedField`). `$` names belong to the query language — a stored field spelled
-that way cannot be matched by naming it, and `$and` is where the next section puts conditions that
-cannot share a field document.
-
-**An unknown operator is an error, never a fallback to equality.** A typo must not turn into a query
-that quietly matches the wrong documents:
-
-```go
-q := users.Where("age", "bigger than", 18)
-q.Err() // good: Where("age", "bigger than"): unknown operator "bigger than"
-```
-
-The error is also returned by the terminal method, so the chain stays flat — see
-[Errors](#errors).
-
-### Two conditions on one field
-
-A range on a single field merges into one operator document, the way you would write it:
-
-```go
-users.Where("age", ">=", 18).Where("age", "<", 65)
-// {"age": {"$gte": 18, "$lt": 65}}
-```
-
-When the two conditions cannot share a document — an equality, or the same operator twice — the
-newcomer goes into a top-level `$and` instead of overwriting:
-
-```go
-users.Where("age", ">", 18).Where("age", ">", 21)
-// {"age": {"$gt": 18}, "$and": [{"age": {"$gt": 21}}]}
-```
-
-Both mean what they read like. Nothing is dropped, which matters most when the two conditions are
-added to one query by different layers of your code — middleware narrowing by tenant, then a handler
-narrowing by age — so neither layer has to know what the other did.
+Two names are refused: blank or all-spaces (`ErrEmptyField`), and anything starting with `$`
+(`ErrReservedField`) — those belong to the query language, and `$and` in particular is where merged
+conditions go.
 
 ### Reading
 
 ```go
 all, err := users.Where("age", ">=", 18).All(ctx)  // []User, never nil
 one, err := users.Where("email", "=", e).One(ctx)  // User
-```
 
-`One` returns the driver's own sentinel when nothing matched:
-
-```go
-u, err := users.Where("email", "=", email).One(ctx)
-if errors.Is(err, mongo.ErrNoDocuments) {
+if errors.Is(err, mongo.ErrNoDocuments) {          // the driver's own sentinel
     // not found
 }
 ```
 
-`All` never returns a nil slice, so an empty result encodes as `[]` rather than `null` in a JSON
-response.
-
-Both take driver options as trailing arguments, so anything `good` does not wrap is one argument
-away:
+Both take driver options as trailing arguments:
 
 ```go
 users.Query().All(ctx,
     options.Find().SetLimit(20).SetSort(bson.D{{Key: "name", Value: 1}}))
 ```
 
-### Inserting
-
-`InsertAll` inserts a typed slice. The driver's `InsertMany` takes `[]any`, which means copying the
-slice at every call site; this does it once:
+### `InsertAll` — a typed slice
 
 ```go
 res, err := users.InsertAll(ctx, []User{{Name: "Ada"}, {Name: "Bob"}})
 ```
 
-An empty or nil slice is the driver's error, not this package's: `InsertMany` rejects it and
-`errors.Is(err, mongo.ErrEmptySlice)` is how you check. Inserting nothing is not quietly reported as
-success — if an empty batch is normal in your loop, skip the call.
+An empty or nil slice is the driver's error, not this package's: check
+`errors.Is(err, mongo.ErrEmptySlice)`. Inserting nothing is not quietly reported as success.
 
-### `Decode` — cursors into slices
-
-For driver calls made directly on the embedded collection:
+### `Decode` — a cursor into a slice
 
 ```go
 cur, err := users.Find(ctx, bson.M{"name": "Eve"})
 found, err := good.Decode[User](ctx, cur, err)
 ```
 
-`Decode` takes the error from the call that produced the cursor, so there is no error check in
-between, and it closes the cursor for you. The slice is never nil.
-
-A nil cursor with no error is `good.ErrNilCursor`. The driver returns one or the other, never
-neither, so that pairing is a caller mistake — reported, rather than read back as an empty match.
+Takes the error from the call that produced the cursor, closes the cursor, never returns nil. A nil
+cursor with no error is `ErrNilCursor` — the driver returns one or the other, never neither, so that
+pairing is a caller mistake worth reporting rather than reading back as an empty match.
 
 ### `Filter` — see what you built
 
@@ -231,20 +322,21 @@ f := users.Where("age", ">=", 18).Where("status", "=", "active").Filter()
 // bson.M{"age": bson.M{"$gte": 18}, "status": "active"}
 ```
 
-Log it, assert on it in a test, or hand it to a driver call directly. It is the query's own map, not
-a copy.
+The query's own map, not a copy.
+
+### `NewQuery` — a query with no collection
+
+For unit tests, as in bug #6 above. Terminal methods return `ErrNoCollection`.
 
 ### Errors
 
-Building errors are recorded, not returned, so the chain stays flat. They surface in two places: the
-terminal method, and `Err()`.
+Build errors are recorded, not returned, so the chain stays flat. They surface in the terminal method
+and in `Err()`:
 
 ```go
 users.Where("age", "bogus", 1).All(ctx)
 // nil, good: Where("age", "bogus"): unknown operator "bogus"
 ```
-
-Match them with `errors.Is`:
 
 | Sentinel | Cause |
 |---|---|
@@ -254,308 +346,40 @@ Match them with `errors.Is`:
 | `good.ErrNoCollection` | a query from `NewQuery` reached a terminal method |
 | `good.ErrNilCursor` | `Decode` was handed a nil cursor and no error |
 
-Sentinels carry no `good: ` prefix of their own; the returned error is wrapped with one, plus the
-call that failed, so a message reads as one sentence.
+Sentinels carry no `good: ` prefix of their own; the returned error is wrapped with one plus the call
+that failed, so it reads as one sentence. If several build steps fail, the first is kept.
 
-If several build steps fail, the first error is the one kept — it is usually the cause of the rest.
+---
 
-### Testing filters without a server
+## What `good` does not do
 
-`NewQuery` builds a query with no collection attached. Chaining and `Filter()` work as usual, so the
-filter your handler builds can be unit tested with no database at all:
+Deliberately, and worth knowing before you adopt it:
 
-```go
-func TestSearchFilter(t *testing.T) {
-    q := good.NewQuery[User]().Where("age", ">=", 18)
+- **No update, delete, count or aggregate builders.** Use the embedded driver with your built filter —
+  `users.UpdateMany(ctx, q.Filter(), update)`, `users.CountDocuments(ctx, q.Filter())`,
+  `users.Aggregate(ctx, pipeline)`. The filter builder is the part worth having; the rest is already
+  one call.
+- **No `$or`, `$not`, `$elemMatch`, `$regex`.** Write them as `bson.M` and pass them to a driver call,
+  or mix: `users.Find(ctx, bson.M{"$or": ...})` then `good.Decode`.
+- **No indexes, transactions or change streams.** Already on the embedded collection, unchanged.
+- **No schema, no migrations, no relations, no lazy loading, no identity map.** It is a query builder,
+  not an ORM, and that is the ceiling by design.
 
-    want := bson.M{"age": bson.M{"$gte": 18}}
-    if !reflect.DeepEqual(q.Filter(), want) {
-        t.Errorf("got %v, want %v", q.Filter(), want)
-    }
-}
-```
+If you need those, you need something else, and this package will not be quietly in your way while you
+use it.
 
-Running such a query returns `good.ErrNoCollection` rather than panicking.
-
-## Side by side with the raw driver
-
-Same task, same result, both columns. `coll` is a `*mongo.Collection`; `users` is
-`good.Coll[User](coll)`.
-
-### Getting a typed collection
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-coll := db.Collection("users")
-// The document type lives in your head,
-// and is repeated at every decode site.
-</pre>
-</td><td>
-<pre lang="go">
-users := good.Coll[User](db.Collection("users"))
-// Stated once. Every read decodes into User.
-</pre>
-</td></tr>
-</table>
-
-### Inserting a typed slice
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-docs := []User{{Name: "Ada"}, {Name: "Bob"}}
-
-anys := make([]any, len(docs))
-for i := range docs {
-    anys[i] = docs[i]
-}
-_, err := coll.InsertMany(ctx, anys)
-</pre>
-</td><td>
-<pre lang="go">
-_, err := users.InsertAll(ctx,
-    []User{{Name: "Ada"}, {Name: "Bob"}})
-</pre>
-</td></tr>
-</table>
-
-`InsertMany` takes `[]any`, so the copy loop appears at every call site. `InsertAll` does it once,
-inside the package.
-
-### Finding many
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-cur, err := coll.Find(ctx,
-    bson.M{"age": bson.M{"$gte": 18}})
-if err != nil {
-    return err
-}
-defer cur.Close(ctx)
-
-adults := []User{}
-if err := cur.All(ctx, &amp;adults); err != nil {
-    return err
-}
-</pre>
-</td><td>
-<pre lang="go">
-adults, err := users.Where("age", "&gt;=", 18).All(ctx)
-if err != nil {
-    return err
-}
-</pre>
-</td></tr>
-</table>
-
-### Two conditions
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-filter := bson.M{
-    "age":    bson.M{"$gte": 18},
-    "status": "active",
-}
-</pre>
-</td><td>
-<pre lang="go">
-q := users.
-    Where("age", "&gt;=", 18).
-    Where("status", "=", "active")
-</pre>
-</td></tr>
-</table>
-
-### Two conditions on the *same* field
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-// Both conditions must go in one document,
-// so the code that adds the second has to
-// know the first exists.
-filter := bson.M{"age": bson.M{"$gte": 18}}
-
-// Elsewhere — this silently replaces $gte:
-filter["age"] = bson.M{"$lt": 65}
-</pre>
-</td><td>
-<pre lang="go">
-q := users.
-    Where("age", "&gt;=", 18).
-    Where("age", "&lt;", 65)
-
-// {"age": {"$gte": 18, "$lt": 65}}
-// Neither call needs to know about the other,
-// and nothing is dropped.
-</pre>
-</td></tr>
-</table>
-
-This is the case that bites when one layer's conditions (tenant, permissions) meet another's on the
-same query.
-
-### A mistyped operator
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-// Missing $ — a legal filter that matches
-// documents whose age equals the subdocument
-// {gte: 18}. Nothing errors; you get zero rows.
-coll.Find(ctx, bson.M{"age": bson.M{"gte": 18}})
-</pre>
-</td><td>
-<pre lang="go">
-q := users.Where("age", "gtee", 18)
-q.Err()
-// good: Where("age", "gtee"):
-//   unknown operator "gtee"
-</pre>
-</td></tr>
-</table>
-
-### Finding one, and handling a miss
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-var u User
-err := coll.FindOne(ctx,
-    bson.M{"email": email}).Decode(&amp;u)
-if errors.Is(err, mongo.ErrNoDocuments) {
-    // not found
-}
-</pre>
-</td><td>
-<pre lang="go">
-u, err := users.Where("email", "=", email).One(ctx)
-if errors.Is(err, mongo.ErrNoDocuments) {
-    // not found
-}
-</pre>
-</td></tr>
-</table>
-
-The sentinel is the driver's own, deliberately: no new error vocabulary to learn for the most common
-check in the package.
-
-### An empty result in a JSON response
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-var out []User          // nil …
-cur.All(ctx, &amp;out)      // … still nil on no match
-json.Marshal(out)       // null
-
-out := []User{}         // the fix, every time
-</pre>
-</td><td>
-<pre lang="go">
-out, err := users.Query().All(ctx)
-json.Marshal(out)       // []
-</pre>
-</td></tr>
-</table>
-
-### Driver options
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-cur, err := coll.Find(ctx, filter,
-    options.Find().SetLimit(20))
-</pre>
-</td><td>
-<pre lang="go">
-got, err := users.Query().All(ctx,
-    options.Find().SetLimit(20))
-</pre>
-</td></tr>
-</table>
-
-Same options builders, same package. Nothing to relearn, and nothing `good` fails to wrap can block
-you.
-
-### Anything this package does not add
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-coll.Indexes().CreateOne(ctx, model)
-coll.Watch(ctx, pipeline)
-coll.Drop(ctx)
-</pre>
-</td><td>
-<pre lang="go">
-users.Indexes().CreateOne(ctx, model)
-users.Watch(ctx, pipeline)
-users.Drop(ctx)
-</pre>
-</td></tr>
-</table>
-
-Identical, because `Collection[T]` embeds `*mongo.Collection`. Adopting `good` costs no capability.
-
-### Unit-testing the filter your handler builds
-
-<table>
-<tr><th>Raw driver</th><th><code>good</code></th></tr>
-<tr valign="top"><td>
-<pre lang="go">
-// The filter is built inside the handler, so
-// testing it means either exporting a
-// buildFilter helper or standing up a server.
-</pre>
-</td><td>
-<pre lang="go">
-q := good.NewQuery[User]().Where("age", "&gt;=", 18)
-
-want := bson.M{"age": bson.M{"$gte": 18}}
-reflect.DeepEqual(q.Filter(), want) // true
-</pre>
-</td></tr>
-</table>
-
-### What that adds up to
-
-| Task | Raw driver | `good` |
-|---|---|---|
-| Find many and decode | 10 lines, `defer Close`, two error checks | 1 line, one error check |
-| Insert a typed slice | 5 lines, a copy loop per call site | 1 line |
-| Range on one field | one shared `bson.M`, callers must coordinate | two independent `Where` calls |
-| Mistyped operator | a filter that matches nothing, no error | build error naming the call |
-| Empty result | `[]User{}` remembered at every call site | never nil |
-| Options, indexes, watch | native | native, unchanged |
+---
 
 ## Rules of the road
 
 - **A query is mutable.** Chaining changes the query and returns the same one, like the driver's own
-  options builders. So a `*Query` is one request's, not a reusable base: build it from the
-  collection each time, and do not share one across goroutines. A `Collection` holds no per-query
-  state and is safe to share.
-- **Nothing is added behind your back.** No soft deletes, no default scopes, no automatic
-  timestamps, no operator guessed from a typo.
-- **Caller options win.** Driver options you pass to a terminal method are applied last.
-- **The driver is never hidden.** The collection is embedded, the filter is readable `bson.M`, and
-  the escape hatch is always one method away.
-
-Indexes, transactions and change streams need no wrapper here — they are already on the embedded
-driver collection.
+  options builders. So a `*Query` is one request's, not a reusable base: build it from the collection
+  each time, and do not share one across goroutines. A `Collection` holds no per-query state and is
+  safe to share.
+- **Nothing is added behind your back.** No soft deletes, no default scopes, no automatic timestamps,
+  no operator guessed from a typo.
+- **Caller options win.** Driver options passed to a terminal method are applied last.
+- **The driver is never hidden.** Collection embedded, filter readable, escape hatch one method away.
 
 ## Development
 
@@ -572,3 +396,4 @@ Integration tests run only when `GOOD_TEST_URI` is set.
 ## License
 
 MIT
+</content>
