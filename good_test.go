@@ -6,8 +6,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/riceball-tw/good"
 )
@@ -130,6 +133,12 @@ func TestWhereOperators(t *testing.T) {
 	}
 }
 
+func TestQueryStartsWithAnEmptyFilter(t *testing.T) {
+	// Documented as "matches every document"; the server's reading of an empty
+	// filter is pinned by TestIntegrationEmptyFilterMatchesEveryDocument.
+	eq(t, q().Filter(), bson.M{})
+}
+
 func TestUnknownOperatorIsAnError(t *testing.T) {
 	built := q().Where("age", "bogus", 1)
 	if !errors.Is(built.Err(), good.ErrBadOperator) {
@@ -161,6 +170,55 @@ func TestWhereRejectsEmptyField(t *testing.T) {
 		if !errors.Is(built.Err(), good.ErrEmptyField) {
 			t.Errorf("Where(%q): want ErrEmptyField, got %v", field, built.Err())
 		}
+		// A rejected field must not reach the filter either.
+		eq(t, built.Filter(), bson.M{})
+	}
+
+	// Same message shape as every other error: the package named once, then the
+	// call that went wrong. The field cannot be quoted usefully — it is blank —
+	// so the operator is what identifies the call.
+	msg := q().Where("", "=", 1).Err().Error()
+	if !strings.HasPrefix(msg, "good: ") {
+		t.Errorf("message should start with the package name: %q", msg)
+	}
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name repeated: %q", msg)
+	}
+	if !strings.Contains(msg, `"="`) {
+		t.Errorf("message should quote the operator: %q", msg)
+	}
+	if !strings.HasSuffix(msg, good.ErrEmptyField.Error()) {
+		t.Errorf("message should end with the sentinel: %q", msg)
+	}
+}
+
+func TestWhereRejectsAReservedFieldName(t *testing.T) {
+	// "$and" is the key merge puts its own conditions under, so a field by that
+	// name would build a filter the server rejects. The rest of the "$" names
+	// are the query language's too: a stored field spelled that way cannot be
+	// matched by naming it.
+	for _, field := range []string{"$and", "$or", "$expr", "$"} {
+		built := q().Where(field, "=", 1)
+		if !errors.Is(built.Err(), good.ErrReservedField) {
+			t.Errorf("Where(%q): want ErrReservedField, got %v", field, built.Err())
+		}
+		eq(t, built.Filter(), bson.M{})
+	}
+
+	// A "$" anywhere but the front is an ordinary character, and a dotted path
+	// still reaches into a subdocument.
+	for _, field := range []string{"a$b", "price.us$", " $and"} {
+		if err := q().Where(field, "=", 1).Err(); err != nil {
+			t.Errorf("Where(%q): unexpected error %v", field, err)
+		}
+	}
+
+	msg := q().Where("$and", "=", 1).Err().Error()
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name repeated: %q", msg)
+	}
+	if !strings.Contains(msg, `"$and"`) {
+		t.Errorf("message should quote the offending field: %q", msg)
 	}
 }
 
@@ -180,6 +238,21 @@ func TestQueryIsMutable(t *testing.T) {
 		t.Fatal("Where should return the same query")
 	}
 	eq(t, base.Filter(), bson.M{"age": bson.M{"$gte": 18}, "status": "active"})
+}
+
+func TestFilterIsTheQueryOwnMap(t *testing.T) {
+	// Documented contract: Filter returns the query's own map, not a copy, so
+	// writing to it changes what the query will run.
+	built := q().Where("age", ">=", 18)
+	built.Filter()["status"] = "active"
+	eq(t, built.Filter(), bson.M{"age": bson.M{"$gte": 18}, "status": "active"})
+
+	// And the next Where sees the write.
+	built.Where("age", "<", 65)
+	eq(t, built.Filter(), bson.M{
+		"age":    bson.M{"$gte": 18, "$lt": 65},
+		"status": "active",
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +307,89 @@ func TestSameFieldThirdConditionAppendsToTheSameAnd(t *testing.T) {
 	})
 }
 
+func TestSameFieldMergesIntoTheFieldDocWhileAnAndExists(t *testing.T) {
+	// The shared-filter plus per-request-filter shape from the README: an $and
+	// is already there from an earlier clash, and the newcomer still belongs in
+	// the field's own operator document because nothing there conflicts.
+	built := q().
+		Where("age", ">", 18).
+		Where("age", ">", 21).
+		Where("age", "<", 65)
+	eq(t, built.Filter(), bson.M{
+		"age":  bson.M{"$gt": 18, "$lt": 65},
+		"$and": []any{bson.M{"age": bson.M{"$gt": 21}}},
+	})
+
+	// Another field is unaffected by the $and being present.
+	built.Where("status", "=", "active")
+	eq(t, built.Filter(), bson.M{
+		"age":    bson.M{"$gt": 18, "$lt": 65},
+		"status": "active",
+		"$and":   []any{bson.M{"age": bson.M{"$gt": 21}}},
+	})
+}
+
+func TestAnUnrecognisedAndShapeIsKeptAsOneBranch(t *testing.T) {
+	// Filter() hands out the query's own map, so a caller can put an $and there
+	// in a shape this package never writes. It is kept as a branch rather than
+	// dropped: losing it would silently widen the query.
+	built := q().Where("age", ">", 18)
+	built.Filter()["$and"] = bson.M{"legacy": true} // a document, not []any
+	built.Where("age", ">", 21)                     // clashes, so it goes to $and
+
+	eq(t, built.Filter(), bson.M{
+		"age": bson.M{"$gt": 18},
+		"$and": []any{
+			bson.M{"legacy": true},
+			bson.M{"age": bson.M{"$gt": 21}},
+		},
+	})
+}
+
+func TestMergingDoesNotWriteIntoTheCallersMap(t *testing.T) {
+	// An equality stores the caller's value as it stands, so the document under
+	// a field can be a map the caller still holds. Merging must not write into
+	// it: the query would be right, and the caller's map would be quietly wrong
+	// everywhere else it is used.
+	callers := bson.M{"$gt": 5}
+	built := q().Where("age", "=", callers).Where("age", "<", 9)
+
+	eq(t, callers, bson.M{"$gt": 5})
+	eq(t, built.Filter(), bson.M{"age": bson.M{"$gt": 5, "$lt": 9}})
+
+	// A second query over the same map sees it as it was written, not as the
+	// first query left it.
+	other := q().Where("age", "=", callers).Where("age", "<", 3)
+	eq(t, callers, bson.M{"$gt": 5})
+	eq(t, other.Filter(), bson.M{"age": bson.M{"$gt": 5, "$lt": 3}})
+}
+
+func TestAnOperatorDocIsNotMergedWithAnEqualityToADocument(t *testing.T) {
+	// The mirror of TestEqualityToADocumentIsNotMergedInto: this time the
+	// operator document is already there and the newcomer is the exact-match
+	// document. It is a value, not an operator document, so it cannot join.
+	built := q().
+		Where("pref", ">", 1).
+		Where("pref", "=", bson.M{"theme": "dark"})
+	eq(t, built.Filter(), bson.M{
+		"pref": bson.M{"$gt": 1},
+		"$and": []any{bson.M{"pref": bson.M{"theme": "dark"}}},
+	})
+}
+
+func TestEqualityToAnEmptyDocumentIsNotMergedInto(t *testing.T) {
+	// {"pref": {}} matches an empty subdocument exactly. It has no keys to
+	// conflict with, but it is a value, not an operator document, so merging
+	// into it would change what it means.
+	built := q().
+		Where("pref", "=", bson.M{}).
+		Where("pref", ">", 1)
+	eq(t, built.Filter(), bson.M{
+		"pref": bson.M{},
+		"$and": []any{bson.M{"pref": bson.M{"$gt": 1}}},
+	})
+}
+
 func TestEqualityToADocumentIsNotMergedInto(t *testing.T) {
 	// {"pref": {"theme": "dark"}} matches that exact subdocument. Merging a
 	// second condition into it would change what it means, so the newcomer goes
@@ -262,8 +418,15 @@ func TestTerminalWithoutCollection(t *testing.T) {
 	}
 
 	_, err := q().All(ctx)
-	if msg := err.Error(); !strings.HasPrefix(msg, "good: ") {
+	msg := err.Error()
+	if !strings.HasPrefix(msg, "good: ") {
 		t.Errorf("message should name the package: %q", msg)
+	}
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name repeated: %q", msg)
+	}
+	if msg != "good: "+good.ErrNoCollection.Error() {
+		t.Errorf("unexpected message shape: %q", msg)
 	}
 }
 
@@ -276,6 +439,107 @@ func TestTerminalReportsTheBuildError(t *testing.T) {
 	}
 }
 
+// offline builds a Collection pointed at a port nothing is listening on. Only
+// good for calls the driver settles client-side, before it selects a server;
+// the short selection timeout is so that a call which does reach for one fails
+// in a second rather than the default thirty.
+func offline(t *testing.T) good.Collection[User] {
+	t.Helper()
+	client, err := mongo.Connect(options.Client().
+		ApplyURI("mongodb://127.0.0.1:1").
+		SetDirect(true).
+		SetServerSelectionTimeout(time.Second))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Disconnect(context.Background()) })
+	return good.Coll[User](client.Database("good_test").Collection(t.Name()))
+}
+
+func TestCollectionStartsAQuery(t *testing.T) {
+	// Both entry points only build a filter, so neither needs a server.
+	c := offline(t)
+	eq(t, c.Query().Filter(), bson.M{})
+	eq(t, c.Where("age", ">=", 18).Filter(), bson.M{"age": bson.M{"$gte": 18}})
+
+	// Where is Query().Where, so the build error lands the same way.
+	if err := c.Where("age", "bogus", 1).Err(); !errors.Is(err, good.ErrBadOperator) {
+		t.Errorf("want ErrBadOperator, got %v", err)
+	}
+}
+
+func TestInsertAllRejectsAnEmptySlice(t *testing.T) {
+	// Inserting nothing is the driver's error, passed through unchanged: no new
+	// vocabulary to learn, and not quietly reported as success. InsertMany
+	// rejects the slice before it looks for a server, so no server is needed to
+	// pin the contract.
+	c := offline(t)
+	for _, tt := range []struct {
+		name string
+		docs []User
+	}{
+		{"empty", []User{}},
+		{"nil", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := c.InsertAll(context.Background(), tt.docs)
+			if !errors.Is(err, mongo.ErrEmptySlice) {
+				t.Fatalf("want mongo.ErrEmptySlice, got %v", err)
+			}
+			if res != nil {
+				t.Errorf("want no result on error, got %+v", res)
+			}
+		})
+	}
+}
+
+// cursor builds a real *mongo.Cursor over documents, with no server involved.
+func cursor(t *testing.T, docs ...any) *mongo.Cursor {
+	t.Helper()
+	cur, err := mongo.NewCursorFromDocuments(docs, nil, nil)
+	if err != nil {
+		t.Fatalf("NewCursorFromDocuments: %v", err)
+	}
+	return cur
+}
+
+func TestDecodeDrainsTheCursor(t *testing.T) {
+	got, err := good.Decode[User](context.Background(), cursor(t,
+		User{Name: "Ada", Age: 36},
+		User{Name: "Bob", Age: 17},
+	), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, got, []User{{Name: "Ada", Age: 36}, {Name: "Bob", Age: 17}})
+}
+
+func TestDecodeReturnsAnEmptySliceNotNil(t *testing.T) {
+	// The documented reason this exists: [] rather than null in a JSON response.
+	got, err := good.Decode[User](context.Background(), cursor(t), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || len(got) != 0 {
+		t.Fatalf("want an empty non-nil slice, got %#v", got)
+	}
+}
+
+func TestDecodeReportsADecodeFailure(t *testing.T) {
+	// age is an int on User; a string there fails to decode, and the error is
+	// returned rather than a partial slice.
+	got, err := good.Decode[User](context.Background(), cursor(t,
+		bson.M{"name": "Ada", "age": 36},
+		bson.M{"name": "Bob", "age": "seventeen"},
+	), nil)
+	if err == nil {
+		t.Fatalf("want a decode error, got %+v", got)
+	}
+	if got != nil {
+		t.Errorf("want no slice on error, got %#v", got)
+	}
+}
+
 func TestDecodePassesTheCursorErrorThrough(t *testing.T) {
 	want := errors.New("find failed")
 	got, err := good.Decode[User](context.Background(), nil, want)
@@ -284,5 +548,39 @@ func TestDecodePassesTheCursorErrorThrough(t *testing.T) {
 	}
 	if got != nil {
 		t.Errorf("want no slice on error, got %#v", got)
+	}
+}
+
+func TestDecodeRejectsANilCursorWithNoError(t *testing.T) {
+	// The driver returns a cursor or an error, never neither, so this pairing is
+	// a caller mistake. It is reported rather than read back as an empty match,
+	// and it must not panic on the deferred Close.
+	got, err := good.Decode[User](context.Background(), nil, nil)
+	if !errors.Is(err, good.ErrNilCursor) {
+		t.Fatalf("want ErrNilCursor, got %v", err)
+	}
+	if got != nil {
+		t.Errorf("want no slice on error, got %#v", got)
+	}
+
+	msg := err.Error()
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name should appear once: %q", msg)
+	}
+	if !strings.Contains(msg, "Decode") {
+		t.Errorf("message should name the call: %q", msg)
+	}
+}
+
+func TestDecodeErrorWinsOverANilCursor(t *testing.T) {
+	// Both nil is the caller's mistake; an error with no cursor is the driver's
+	// normal failure shape, and that error is what the caller needs to see.
+	want := errors.New("find failed")
+	_, err := good.Decode[User](context.Background(), nil, want)
+	if !errors.Is(err, want) {
+		t.Fatalf("want the original error, got %v", err)
+	}
+	if errors.Is(err, good.ErrNilCursor) {
+		t.Errorf("ErrNilCursor should not shadow the real error: %v", err)
 	}
 }

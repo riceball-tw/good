@@ -18,7 +18,8 @@
 // Rules of the road:
 //
 //   - A [Query] is mutable, like the driver's own options builders. Chaining
-//     mutates and returns the same query.
+//     mutates and returns the same query, so one belongs to one request and is
+//     not safe to share across goroutines. A [Collection] is.
 //   - Errors made while building are recorded and returned by the terminal
 //     method, and by [Query.Err], so the chain stays flat.
 //   - Nothing is added to your filter behind your back: no soft deletes, no
@@ -28,6 +29,7 @@ package good
 
 import (
 	"context"
+	"fmt"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -62,6 +64,10 @@ func (c Collection[T]) Where(field, op string, value any) *Query[T] {
 
 // InsertAll inserts a typed slice. The driver's InsertMany takes []any, which
 // means copying the slice at every call site; this does it once, here.
+//
+// An empty or nil slice is the driver's error to give, not this package's:
+// InsertMany rejects it with [mongo.ErrEmptySlice], and that is what comes
+// back. Inserting nothing is not quietly reported as success.
 func (c Collection[T]) InsertAll(
 	ctx context.Context,
 	docs []T,
@@ -82,9 +88,16 @@ func (c Collection[T]) InsertAll(
 //	users, err := good.Decode[User](ctx, cur, err)
 //
 // The result is never nil, so an empty match encodes as [] rather than null.
+//
+// A nil cursor with no error is [ErrNilCursor]: the driver returns a cursor or
+// an error, never neither, so that pairing is a caller mistake and reporting it
+// beats reading back as an empty result.
 func Decode[T any](ctx context.Context, cur *mongo.Cursor, err error) ([]T, error) {
 	if err != nil {
 		return nil, err
+	}
+	if cur == nil {
+		return nil, fmt.Errorf("good: Decode: %w", ErrNilCursor)
 	}
 	defer cur.Close(ctx)
 	out := []T{}

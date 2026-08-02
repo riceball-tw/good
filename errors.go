@@ -22,7 +22,19 @@ var (
 	// nothing.
 	ErrEmptyField = errors.New("empty field name")
 
+	// ErrReservedField means a field name began with "$". Those names belong to
+	// the query language, not to your documents: a stored field spelled that
+	// way cannot be matched by naming it, and "$and" in particular is the key
+	// this package puts its own conditions under.
+	ErrReservedField = errors.New("reserved field name")
+
 	// ErrNoCollection means a query built by [NewQuery] reached a terminal
 	// method. Such a query can be built and inspected, but not run.
 	ErrNoCollection = errors.New("query has no collection")
+
+	// ErrNilCursor means [Decode] was handed a nil cursor and no error. The
+	// driver never does that — it returns one or the other — so this is a
+	// caller mistake, reported rather than turned into an empty result that
+	// would read as "nothing matched".
+	ErrNilCursor = errors.New("nil cursor")
 )

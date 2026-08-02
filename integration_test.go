@@ -76,6 +76,81 @@ func TestIntegrationAll(t *testing.T) {
 	}
 }
 
+func TestIntegrationEmptyFilterMatchesEveryDocument(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Documented: Query() starts with an empty filter, which matches every
+	// document. Only a real server can say whether that is true.
+	got, err := c.Query().All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestIntegrationInsertAllEmptySliceWritesNothing(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+
+	// The error itself is pinned without a server by TestInsertAllRejectsAnEmptySlice;
+	// what needs one is the other half of the contract — that the rejected call
+	// left the collection alone.
+	if _, err := c.InsertAll(ctx, []User{}); !errors.Is(err, mongo.ErrEmptySlice) {
+		t.Fatalf("want mongo.ErrEmptySlice, got %v", err)
+	}
+	got, err := c.Query().All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestIntegrationInsertAllReturnsTheInsertedIDs(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+
+	docs := []User{{Name: "Ada"}, {Name: "Bob"}}
+	res, err := c.InsertAll(ctx, docs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.InsertedIDs) != len(docs) {
+		t.Fatalf("want %d ids, got %+v", len(docs), res.InsertedIDs)
+	}
+
+	// The copy into []any is by value, so the caller's slice keeps its zero IDs
+	// rather than picking up the ones the driver generated.
+	for i, u := range docs {
+		if !u.ID.IsZero() {
+			t.Errorf("docs[%d] was modified: %+v", i, u)
+		}
+	}
+}
+
+func TestIntegrationAllPassesADriverErrorThrough(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Filter() hands out the query's own map, so a caller can put something in
+	// it that only the server can reject. That error is the caller's to see.
+	q := c.Query()
+	q.Filter()["$nonsense"] = 1
+	got, err := q.All(ctx)
+	if err == nil {
+		t.Fatalf("want a server error, got %+v", got)
+	}
+	if got != nil {
+		t.Errorf("want no slice on error, got %#v", got)
+	}
+}
+
 func TestIntegrationOne(t *testing.T) {
 	ctx := context.Background()
 	c := users(t)
@@ -137,6 +212,40 @@ func TestIntegrationCallerOptionsAreForwarded(t *testing.T) {
 	}
 	if len(got) != 2 {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestIntegrationOneCallerOptionsAreForwarded(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// One takes FindOneOptions the same way All takes FindOptions: without the
+	// sort it would be Ada, the first inserted.
+	got, err := c.Query().One(ctx, options.FindOne().SetSort(bson.D{{Key: "age", Value: 1}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Bob" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestIntegrationAndCoexistsWithAMergedFieldDoc(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// {"age": {"$gt": 18, "$lt": 40}, "$and": [{"age": {"$gt": 21}}]} — the
+	// shape a shared filter plus a per-request filter produces. The server has
+	// to read it as all three conditions ANDed: only Ada (36) qualifies.
+	q := c.Where("age", ">", 18).Where("age", ">", 21).Where("age", "<", 40)
+	got, err := q.All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "Ada" {
+		t.Fatalf("filter %v gave %+v", q.Filter(), got)
 	}
 }
 

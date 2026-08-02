@@ -16,6 +16,10 @@ import (
 //
 // Errors made while chaining are recorded and reported by [Query.Err] and by
 // every terminal method.
+//
+// Because it is mutable, a Query belongs to one request rather than being a
+// reusable base, and must not be shared across goroutines. A [Collection] holds
+// no per-query state and is safe to share.
 type Query[T any] struct {
 	coll   *mongo.Collection
 	filter bson.M
@@ -69,11 +73,16 @@ func (q *Query[T]) check() error {
 // documents.
 //
 // The field name is used exactly as given — MongoDB allows spaces and dots in
-// field names, and dots reach into subdocuments — but a name that is blank or
-// only spaces is an error, since it is a mistake every time.
+// field names, and dots reach into subdocuments — with two exceptions. A name
+// that is blank or only spaces is [ErrEmptyField], and one beginning with "$"
+// is [ErrReservedField]: those belong to the query language, and "$and" is
+// where this package puts conditions that cannot share a field document.
 func (q *Query[T]) Where(field, op string, value any) *Query[T] {
 	if strings.TrimSpace(field) == "" {
 		return q.fail(fmt.Errorf("good: Where(op %q): %w", op, ErrEmptyField))
+	}
+	if strings.HasPrefix(field, "$") {
+		return q.fail(fmt.Errorf("good: Where(%q, %q): %w", field, op, ErrReservedField))
 	}
 	v, err := cond(op, value)
 	if err != nil {

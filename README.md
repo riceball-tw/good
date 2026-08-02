@@ -132,6 +132,11 @@ users.Where("address.city", "=", "Taipei")
 // {"address.city": "Taipei"}
 ```
 
+Two names are refused: one that is blank or only spaces (`good.ErrEmptyField`), and one beginning
+with `$` (`good.ErrReservedField`). `$` names belong to the query language — a stored field spelled
+that way cannot be matched by naming it, and `$and` is where the next section puts conditions that
+cannot share a field document.
+
 **An unknown operator is an error, never a fallback to equality.** A typo must not turn into a query
 that quietly matches the wrong documents:
 
@@ -160,8 +165,9 @@ users.Where("age", ">", 18).Where("age", ">", 21)
 // {"age": {"$gt": 18}, "$and": [{"age": {"$gt": 21}}]}
 ```
 
-Both mean what they read like. Nothing is dropped, which matters most when the conditions come from
-different layers of your code — a shared permission filter and a per-request one, say.
+Both mean what they read like. Nothing is dropped, which matters most when the two conditions are
+added to one query by different layers of your code — middleware narrowing by tenant, then a handler
+narrowing by age — so neither layer has to know what the other did.
 
 ### Reading
 
@@ -199,6 +205,10 @@ slice at every call site; this does it once:
 res, err := users.InsertAll(ctx, []User{{Name: "Ada"}, {Name: "Bob"}})
 ```
 
+An empty or nil slice is the driver's error, not this package's: `InsertMany` rejects it and
+`errors.Is(err, mongo.ErrEmptySlice)` is how you check. Inserting nothing is not quietly reported as
+success — if an empty batch is normal in your loop, skip the call.
+
 ### `Decode` — cursors into slices
 
 For driver calls made directly on the embedded collection:
@@ -210,6 +220,9 @@ found, err := good.Decode[User](ctx, cur, err)
 
 `Decode` takes the error from the call that produced the cursor, so there is no error check in
 between, and it closes the cursor for you. The slice is never nil.
+
+A nil cursor with no error is `good.ErrNilCursor`. The driver returns one or the other, never
+neither, so that pairing is a caller mistake — reported, rather than read back as an empty match.
 
 ### `Filter` — see what you built
 
@@ -237,7 +250,9 @@ Match them with `errors.Is`:
 |---|---|
 | `good.ErrBadOperator` | `Where` got an operator this package does not know |
 | `good.ErrEmptyField` | a field name was blank or only spaces |
+| `good.ErrReservedField` | a field name began with `$` |
 | `good.ErrNoCollection` | a query from `NewQuery` reached a terminal method |
+| `good.ErrNilCursor` | `Decode` was handed a nil cursor and no error |
 
 Sentinels carry no `good: ` prefix of their own; the returned error is wrapped with one, plus the
 call that failed, so a message reads as one sentence.
@@ -385,7 +400,8 @@ q := users.
 </td></tr>
 </table>
 
-This is the case that bites when a shared filter (tenant, permissions) meets a per-request one.
+This is the case that bites when one layer's conditions (tenant, permissions) meet another's on the
+same query.
 
 ### A mistyped operator
 
@@ -529,7 +545,9 @@ reflect.DeepEqual(q.Filter(), want) // true
 ## Rules of the road
 
 - **A query is mutable.** Chaining changes the query and returns the same one, like the driver's own
-  options builders.
+  options builders. So a `*Query` is one request's, not a reusable base: build it from the
+  collection each time, and do not share one across goroutines. A `Collection` holds no per-query
+  state and is safe to share.
 - **Nothing is added behind your back.** No soft deletes, no default scopes, no automatic
   timestamps, no operator guessed from a typo.
 - **Caller options win.** Driver options you pass to a terminal method are applied last.

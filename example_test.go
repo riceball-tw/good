@@ -97,6 +97,19 @@ func ExampleQuery_Err() {
 	// true
 }
 
+// A field name beginning with "$" belongs to the query language, not to your
+// documents — and "$and" is where the package puts conditions that cannot share
+// a field document.
+func ExampleQuery_Where_reservedField() {
+	q := good.NewQuery[User]().Where("$and", "=", 1)
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrReservedField))
+	// Output:
+	// good: Where("$and", "="): reserved field name
+	// true
+}
+
 // NewQuery attaches no collection, so a filter can be built and asserted on
 // without a server.
 func ExampleNewQuery() {

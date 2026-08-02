@@ -51,7 +51,14 @@ func merge(m bson.M, field string, value any) {
 	prevDoc, prevOK := prev.(bson.M)
 	newDoc, newOK := value.(bson.M)
 	if prevOK && newOK && isOperatorDoc(prevDoc) && isOperatorDoc(newDoc) && !overlaps(prevDoc, newDoc) {
-		maps.Copy(prevDoc, newDoc)
+		// A third document rather than a write into prevDoc: an equality stores
+		// the caller's value as it stands, so prevDoc may be a map the caller
+		// owns and still uses. This package writes only into containers it
+		// built itself.
+		merged := make(bson.M, len(prevDoc)+len(newDoc))
+		maps.Copy(merged, prevDoc)
+		maps.Copy(merged, newDoc)
+		m[field] = merged
 		return
 	}
 
