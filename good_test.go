@@ -404,6 +404,145 @@ func TestEqualityToADocumentIsNotMergedInto(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// projection
+// ---------------------------------------------------------------------------
+
+func TestProjectionIsUnsetUntilAskedFor(t *testing.T) {
+	// No Select and no Omit means no projection option at all, rather than an
+	// empty document — which MongoDB reads as "include nothing but _id".
+	if got := q().Projection(); got != nil {
+		t.Errorf("want nil, got %#v", got)
+	}
+}
+
+func TestSelectBuildsAnInclusionProjection(t *testing.T) {
+	eq(t, q().Select("name", "email").Projection(),
+		bson.D{{Key: "name", Value: 1}, {Key: "email", Value: 1}})
+}
+
+func TestOmitBuildsAnExclusionProjection(t *testing.T) {
+	eq(t, q().Omit("email", "tags").Projection(),
+		bson.D{{Key: "email", Value: 0}, {Key: "tags", Value: 0}})
+}
+
+func TestProjectionKeepsTheOrderFieldsWereNamed(t *testing.T) {
+	// A bson.D is ordered and the driver marshals it as written, so separate
+	// calls have to read the same way one call with the same fields does.
+	eq(t, q().Select("b").Select("a").Select("c").Projection(),
+		bson.D{{Key: "b", Value: 1}, {Key: "a", Value: 1}, {Key: "c", Value: 1}})
+}
+
+func TestNamingAFieldTwiceSetsItOnce(t *testing.T) {
+	// Two entries with the same key is a projection document MongoDB rejects,
+	// so the second call overwrites the first where it already is.
+	eq(t, q().Select("name", "email", "name").Projection(),
+		bson.D{{Key: "name", Value: 1}, {Key: "email", Value: 1}})
+}
+
+func TestProjectionMixingIsRejectedInBothDirections(t *testing.T) {
+	if err := q().Select("name").Omit("email").Err(); !errors.Is(err, good.ErrMixedProjection) {
+		t.Errorf("Select then Omit: want ErrMixedProjection, got %v", err)
+	}
+	if err := q().Omit("email").Select("name").Err(); !errors.Is(err, good.ErrMixedProjection) {
+		t.Errorf("Omit then Select: want ErrMixedProjection, got %v", err)
+	}
+
+	err := q().Select("name").Omit("email").Err()
+	msg := err.Error()
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name should appear once: %q", msg)
+	}
+	if !strings.Contains(msg, `Omit("email")`) {
+		t.Errorf("message should name the call and the field: %q", msg)
+	}
+}
+
+func TestOmitIDIsTheOneExclusionAllowedAlongsideSelect(t *testing.T) {
+	// MongoDB's single exception to the inclusion/exclusion rule.
+	got := q().Select("name").Omit("_id")
+	if err := got.Err(); err != nil {
+		t.Fatalf("Select then Omit(_id): %v", err)
+	}
+	eq(t, got.Projection(), bson.D{{Key: "name", Value: 1}, {Key: "_id", Value: 0}})
+
+	// And in the other order, since Omit("_id") commits the query to nothing.
+	got = q().Omit("_id").Select("name")
+	if err := got.Err(); err != nil {
+		t.Fatalf("Omit(_id) then Select: %v", err)
+	}
+	eq(t, got.Projection(), bson.D{{Key: "_id", Value: 0}, {Key: "name", Value: 1}})
+}
+
+func TestSelectingIDThenOmittingItLeavesOneEntry(t *testing.T) {
+	// The shape a caller writes by listing every field they want and then
+	// dropping _id. Two _id keys in one projection is a document the server
+	// rejects, so the exclusion has to replace the inclusion.
+	eq(t, q().Select("name", "_id").Omit("_id").Projection(),
+		bson.D{{Key: "name", Value: 1}, {Key: "_id", Value: 0}})
+}
+
+func TestOmitIDAloneDoesNotBlockAFollowingOmit(t *testing.T) {
+	got := q().Omit("_id").Omit("email")
+	if err := got.Err(); err != nil {
+		t.Fatalf("Omit(_id) then Omit: %v", err)
+	}
+	eq(t, got.Projection(), bson.D{{Key: "_id", Value: 0}, {Key: "email", Value: 0}})
+}
+
+func TestProjectionRejectsEmptyAndReservedFieldNames(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		build func() *good.Query[User]
+		want  error
+	}{
+		{"Select blank", func() *good.Query[User] { return q().Select("") }, good.ErrEmptyField},
+		{"Select spaces", func() *good.Query[User] { return q().Select("   ") }, good.ErrEmptyField},
+		{"Omit blank", func() *good.Query[User] { return q().Omit("") }, good.ErrEmptyField},
+		{"Omit spaces", func() *good.Query[User] { return q().Omit("   ") }, good.ErrEmptyField},
+		{"Select $", func() *good.Query[User] { return q().Select("$meta") }, good.ErrReservedField},
+		{"Omit $", func() *good.Query[User] { return q().Omit("$meta") }, good.ErrReservedField},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.build().Err(); !errors.Is(err, tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, err)
+			}
+		})
+	}
+
+	// A "$" anywhere but the front is an ordinary character: "tags.$" is the
+	// positional operator, and a projection is where it belongs.
+	if err := q().Select("tags.$").Err(); err != nil {
+		t.Errorf("positional projection: %v", err)
+	}
+}
+
+func TestARejectedProjectionFieldIsNotAdded(t *testing.T) {
+	// The chain keeps going after a build error, so the half-built projection
+	// must not carry the field that caused it.
+	got := q().Select("name").Select("$meta").Projection()
+	eq(t, got, bson.D{{Key: "name", Value: 1}})
+}
+
+func TestProjectionErrorReachesTheTerminalMethods(t *testing.T) {
+	ctx := context.Background()
+	c := offline(t)
+
+	if _, err := c.Query().Select("name").Omit("email").All(ctx); !errors.Is(err, good.ErrMixedProjection) {
+		t.Errorf("All: want ErrMixedProjection, got %v", err)
+	}
+	if _, err := c.Query().Select("name").Omit("email").One(ctx); !errors.Is(err, good.ErrMixedProjection) {
+		t.Errorf("One: want ErrMixedProjection, got %v", err)
+	}
+}
+
+func TestProjectionIsTheQueryOwnSlice(t *testing.T) {
+	// Documented: Projection hands back the query's own slice, not a copy.
+	q := q().Select("name")
+	q.Projection()[0].Value = 0
+	eq(t, q.Projection(), bson.D{{Key: "name", Value: 0}})
+}
+
+// ---------------------------------------------------------------------------
 // terminal methods without a collection
 // ---------------------------------------------------------------------------
 

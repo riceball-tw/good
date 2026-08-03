@@ -28,6 +28,13 @@ var (
 	// this package puts its own conditions under.
 	ErrReservedField = errors.New("reserved field name")
 
+	// ErrMixedProjection means [Query.Select] and [Query.Omit] were combined.
+	// MongoDB rejects a projection that both includes and excludes fields, and
+	// it does so at query time — this catches it where the mistake was made.
+	// Omit("_id") is the one exclusion allowed alongside an inclusion, and is
+	// not an error.
+	ErrMixedProjection = errors.New("cannot mix Select and Omit in one projection")
+
 	// ErrNoCollection means a query built by [NewQuery] reached a terminal
 	// method. Such a query can be built and inspected, but not run.
 	ErrNoCollection = errors.New("query has no collection")

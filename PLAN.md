@@ -99,8 +99,12 @@ Integration: insert 3 docs, `All` with a filter, `One`, `mongo.ErrNoDocuments` o
 
 ### Slice 2 — result shaping
 
-Ship: `Sort` (compact `-field` spec, order preserved), `Skip`, `Limit`, `Page`, `Select`, `Omit`,
-`sortDoc`, `ErrMixedProjection`, and the `includes`/`excludes` projection state.
+Split in two. **Slice 2a — projection: done** (`Select`, `Omit`, `Projection`, `setProj`,
+`ErrMixedProjection`, the `includes`/`excludes` state, and `prepend` going live). See the decisions
+log below.
+
+Still to ship — **slice 2b — ordering and paging**: `Sort` (compact `-field` spec, order preserved),
+`Skip`, `Limit`, `Page`, `sortDoc`.
 
 Review: `Page` errors on both `page < 1` and `perPage < 1` (sunday-driver fixed the earlier
 asymmetry — keep both erroring). `Omit("_id")` is the one exclusion allowed alongside `Select`;
@@ -303,6 +307,36 @@ adding two methods. (Per-op methods like `Gt` would buy operator-typo compile ch
 redesign the whole API and are off the table.) Decision to revisit when slicing `Where`'s operator
 surface.
 
+**Slice 2a, split out of slice 2.** Projection ships on its own: it is the half of result shaping
+whose mistakes are silent (a field that leaks, a mix the server rejects on the first real request),
+while sort and paging are a driver option away and fail loudly. Each half is a reviewable commit that
+ships green.
+
+**Slice 2a, `Projection()` added.** sunday-driver has no accessor for the projection, so its only
+assertion on one is through `Pipeline()`. `Filter()` is what makes a filter testable without a
+server; a projection deserves the same, and it is the same escape hatch for a driver call this
+package does not wrap. Returns the query's own `bson.D`, not a copy, exactly as `Filter()` does, and
+`nil` until `Select` or `Omit` is called — no projection at all rather than an empty document, which
+MongoDB reads as "include nothing but `_id`".
+
+**Slice 2a, a repeated field overwrites in place.** sunday-driver appends to `q.proj` per field, so
+`Select("name", "_id").Omit("_id")` — the shape its own doc comment advertises as the allowed
+exception — builds `{"name": 1, "_id": 1, "_id": 0}`, a projection document with a repeated key.
+Verified against mongo:8: the server rejects it with `(Location31250) Path collision at _id`, so the
+one mix the doc comment promises is allowed is the one that does not run. `setProj` writes over the
+existing entry where it already is, which keeps the order fields were named and makes the documented
+exception true. Same fix covers `Select("a", "a")`.
+
+**Slice 2a, `$`-prefixed projection fields refused.** `Select`/`Omit` reject a leading `$`
+(`ErrReservedField`) the way `Where` does: the server rejects such a key in a projection too, and
+build time is where a caller can still fix it. A `$` anywhere but the front is untouched, so the
+positional `Select("tags.$")` still works.
+
+**Slice 2a, `prepend` is live.** Deferred in slice 1 as dead code; `All` and `One` now set a
+projection of their own, so the caller's options go after it. A caller's projection therefore
+*replaces* the query's rather than merging with it — which is also why passing one cannot produce the
+mixed-projection error the build-time check exists to prevent.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -312,8 +346,8 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 | `Clone` shallow copy corrupts base | Fixed upstream | Slice 8 (port fix + tests) |
 | `ID` hex heuristic guesses | Fixed upstream via `IDHex`; heuristic remains | Slice 3 (re-decide) |
 | `regex` injected `$options:"i"` | Fixed upstream | Slice 6 (keep raw) |
-| `Page` asymmetry | Fixed upstream | Slice 2 |
-| `Select`/`Omit` mixing unvalidated | Fixed upstream | Slice 2 |
+| `Page` asymmetry | Fixed upstream | Slice 2b |
+| `Select`/`Omit` mixing unvalidated | Fixed upstream | Slice 2a (done) |
 | Empty field name unvalidated | Fixed upstream | Slice 1 |
 | Sort inconsistent across write terminals | Open (documented only) | Slice 4 (verify + explain why) |
 | `Exists` vs `Count` paging semantics | Open (documented only) | Slice 5 (decide) |

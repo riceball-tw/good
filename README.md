@@ -145,7 +145,55 @@ func TestSearchFilter(t *testing.T) {
 ```
 
 No server, no container, no mock. `NewQuery` builds a collection-less query; `Filter()` hands back the
-`bson.M`. Running it returns `ErrNoCollection` instead of panicking.
+`bson.M` and `Projection()` the `bson.D`. Running it returns `ErrNoCollection` instead of panicking.
+
+### 7. The field you forgot to leave out
+
+The commonest way a password hash reaches a JSON response is not an injection. It is a `struct` that
+has one and a read that asked for everything:
+
+```go
+var out []User
+cur.All(ctx, &out)     // password_hash and internal_note came back too
+```
+
+Projections are a driver option, several lines away from the query, so they are the part that gets
+skipped. Here they are part of the query:
+
+```go
+users.Query().Omit("password_hash", "internal_note").All(ctx)
+// projection {"password_hash": 0, "internal_note": 0}
+
+users.Query().Select("name", "email").All(ctx)
+// projection {"name": 1, "email": 1}
+```
+
+### 8. A projection the server rejects on the first real request
+
+MongoDB will not take a projection that both includes and excludes fields — `_id` is the one
+exception. The driver does not check:
+
+```go
+coll.Find(ctx, filter, options.Find().SetProjection(bson.M{
+    "name":     1,
+    "password": 0,
+}))
+// server: "Cannot do exclusion on field password in inclusion projection"
+```
+
+Nothing catches it until a request runs, which means a test suite with no server does not catch it at
+all. `good` refuses it where the mistake was made:
+
+```go
+users.Query().Select("name").Omit("password")
+// good: Omit("password"): cannot mix Select and Omit in one projection
+```
+
+Both directions error. The one exception MongoDB allows is the one exception this allows:
+
+```go
+users.Query().Select("name", "_id").Omit("_id")   // fine: {"name": 1, "_id": 0}
+```
 
 ## "Why not just use the driver?"
 
@@ -167,7 +215,7 @@ Adopting it is one line per collection, and it composes with driver code you hav
 users := good.Coll[User](db.Collection("users"))
 ```
 
-Everything not on the list of six is still yours to write however you like.
+Everything not on the list above is still yours to write however you like.
 
 ---
 
@@ -230,7 +278,7 @@ func main() {
 
 ## The whole API
 
-That heading is literal. This is all of it — two types, eleven functions and methods, five sentinel
+That heading is literal. This is all of it — two types, fourteen functions and methods, six sentinel
 errors — and every snippet below has a compiled counterpart in `example_test.go`, so the documentation
 cannot silently drift from the code.
 
@@ -276,6 +324,31 @@ users.Where("address.city", "=", "Taipei")
 Two names are refused: blank or all-spaces (`ErrEmptyField`), and anything starting with `$`
 (`ErrReservedField`) — those belong to the query language, and `$and` in particular is where merged
 conditions go.
+
+### `Select` and `Omit` — which fields come back
+
+```go
+users.Where("age", ">=", 18).Select("name", "email")   // {"name": 1, "email": 1}
+users.Query().Omit("password_hash")                    // {"password_hash": 0}
+```
+
+`Select` names the fields you want; `_id` comes back anyway unless you `Omit` it. `Omit` names the
+fields you do not want and leaves the rest alone. Both take any number of fields, both keep the order
+you named them in, and naming a field twice sets it once — the last call for that field wins, since a
+projection document with a repeated key is one the server rejects.
+
+Mixing the two is `ErrMixedProjection`, in either order, because MongoDB rejects such a projection at
+query time. `Omit("_id")` is its one exception, and this package's one exception:
+
+```go
+users.Query().Select("name").Omit("_id")     // fine: {"name": 1, "_id": 0}
+users.Query().Select("name").Omit("email")   // ErrMixedProjection
+users.Query().Omit("email").Select("name")   // ErrMixedProjection
+```
+
+Field names follow the same rules as in `Where`: used exactly as given, so `Select("address.city")`
+and the positional `Select("tags.$")` work, while blank (`ErrEmptyField`) and `$`-prefixed
+(`ErrReservedField`) names are refused.
 
 ### Reading
 
@@ -324,6 +397,17 @@ f := users.Where("age", ">=", 18).Where("status", "=", "active").Filter()
 
 The query's own map, not a copy.
 
+### `Projection` — see what you built
+
+```go
+p := users.Query().Select("name").Omit("_id").Projection()
+// bson.D{{Key: "name", Value: 1}, {Key: "_id", Value: 0}}
+```
+
+Ordered, as written, and `nil` until `Select` or `Omit` is called — no projection at all rather than
+an empty document, which MongoDB would read as "include nothing but `_id`". The query's own slice,
+not a copy.
+
 ### `NewQuery` — a query with no collection
 
 For unit tests, as in bug #6 above. Terminal methods return `ErrNoCollection`.
@@ -343,6 +427,7 @@ users.Where("age", "bogus", 1).All(ctx)
 | `good.ErrBadOperator` | `Where` got an operator this package does not know |
 | `good.ErrEmptyField` | a field name was blank or only spaces |
 | `good.ErrReservedField` | a field name began with `$` |
+| `good.ErrMixedProjection` | `Select` and `Omit` were combined on one query |
 | `good.ErrNoCollection` | a query from `NewQuery` reached a terminal method |
 | `good.ErrNilCursor` | `Decode` was handed a nil cursor and no error |
 
@@ -355,6 +440,9 @@ that failed, so it reads as one sentence. If several build steps fail, the first
 
 Deliberately, and worth knowing before you adopt it:
 
+- **No sort, skip, limit or paging.** Pass them as driver options —
+  `All(ctx, options.Find().SetSort(bson.D{{Key: "age", Value: -1}}).SetLimit(20))`. Projection is the
+  one find option with a builder here, because it is the one whose mistakes are silent.
 - **No update, delete, count or aggregate builders.** Use the embedded driver with your built filter —
   `users.UpdateMany(ctx, q.Filter(), update)`, `users.CountDocuments(ctx, q.Filter())`,
   `users.Aggregate(ctx, pipeline)`. The filter builder is the part worth having; the rest is already

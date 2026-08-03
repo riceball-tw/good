@@ -89,6 +89,22 @@ func overlaps(a, b bson.M) bool {
 	return false
 }
 
+// setProj adds {field: value} to a projection document, in the order fields
+// were first named — the driver marshals a bson.D as written, and a projection
+// document with the same key twice is one MongoDB rejects. Naming a field again
+// therefore overwrites its value where it already is, which is also what makes
+// Select("name", "_id") followed by Omit("_id") mean {"name": 1, "_id": 0}
+// rather than a document with two _id keys.
+func setProj(d bson.D, field string, value int) bson.D {
+	for i := range d {
+		if d[i].Key == field {
+			d[i].Value = value
+			return d
+		}
+	}
+	return append(d, bson.E{Key: field, Value: value})
+}
+
 // andList returns the existing $and branches, ready to append to. Nothing in
 // this package writes $and in any shape other than []any, and an unrecognised
 // shape is kept as a single branch rather than dropped.

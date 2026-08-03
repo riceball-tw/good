@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -31,6 +32,18 @@ func show(filter bson.M) string {
 		return fmt.Sprint(filter)
 	}
 	return string(b)
+}
+
+// showProj renders a projection the way you would have written it by hand.
+// Printing a bson.D gives Extended JSON, where 1 comes out as
+// {"$numberInt":"1"}; the order, which is the point of a bson.D, is the same
+// either way.
+func showProj(proj bson.D) string {
+	parts := make([]string, 0, len(proj))
+	for _, e := range proj {
+		parts = append(parts, fmt.Sprintf("%q: %v", e.Key, e.Value))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
 }
 
 func Example() {
@@ -205,6 +218,62 @@ func ExampleQuery_Filter_driver() {
 	log.Printf("%d adults", n)
 }
 
+// Select limits the returned fields to the ones named. _id comes back unless
+// you Omit it.
+func ExampleQuery_Select() {
+	q := good.NewQuery[User]().
+		Where("age", ">=", 18).
+		Select("name", "email")
+
+	fmt.Println(showProj(q.Projection()))
+	// Output: {"name": 1, "email": 1}
+}
+
+// Omit drops fields from the returned documents — the shape to reach for when
+// the struct carries something a response must not.
+func ExampleQuery_Omit() {
+	q := good.NewQuery[User]().Omit("password_hash", "internal_note")
+
+	fmt.Println(showProj(q.Projection()))
+	// Output: {"password_hash": 0, "internal_note": 0}
+}
+
+// Omit("_id") is the one exclusion MongoDB allows alongside Select, so listing
+// the fields you want and then dropping _id works.
+func ExampleQuery_Omit_id() {
+	q := good.NewQuery[User]().Select("name", "email").Omit("_id")
+
+	fmt.Println(showProj(q.Projection()))
+	fmt.Println(q.Err())
+	// Output:
+	// {"name": 1, "email": 1, "_id": 0}
+	// <nil>
+}
+
+// Any other mix is refused where the mistake was made, rather than by the
+// server on the first request that runs it.
+func ExampleQuery_Select_mixed() {
+	q := good.NewQuery[User]().Select("name").Omit("email")
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrMixedProjection))
+	// Output:
+	// good: Omit("email"): cannot mix Select and Omit in one projection
+	// true
+}
+
+// Projection returns the bson.D built so far, in the order the fields were
+// named — for a log line, a test assertion, or a driver call this package does
+// not wrap. It is nil until Select or Omit is called.
+//
+// It is the query's own slice, not a copy.
+func ExampleQuery_Projection() {
+	q := good.NewQuery[User]().Select("name").Omit("_id")
+
+	fmt.Println(showProj(q.Projection()))
+	// Output: {"name": 1, "_id": 0}
+}
+
 // All decodes every match. The result is never nil, so an empty match encodes
 // as [] rather than null.
 func ExampleQuery_All() {
@@ -284,6 +353,19 @@ func ExampleQuery_All_options() {
 		log.Fatal(err)
 	}
 	log.Print(len(got))
+}
+
+// "Applied after" is what makes a caller's projection replace the query's own
+// rather than merge with it: only the caller's is sent.
+func ExampleQuery_All_optionsWin() {
+	users := good.Coll[User](db.Collection("users"))
+
+	got, err := users.Query().Select("name").All(ctx,
+		options.Find().SetProjection(bson.D{{Key: "email", Value: 1}}))
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(len(got)) // email came back, name did not
 }
 
 // Decode drains a cursor from a call made directly on the embedded driver

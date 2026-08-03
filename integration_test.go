@@ -249,6 +249,92 @@ func TestIntegrationAndCoexistsWithAMergedFieldDoc(t *testing.T) {
 	}
 }
 
+func TestIntegrationSelectReturnsOnlyTheNamedFields(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	got, err := c.Where("name", "=", "Ada").Select("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	if got[0].Name != "Ada" || got[0].Age != 0 || got[0].Email != "" {
+		t.Errorf("only name should have come back: %+v", got[0])
+	}
+	// _id is returned unless it is omitted.
+	if got[0].ID.IsZero() {
+		t.Errorf("_id should still be there: %+v", got[0])
+	}
+}
+
+func TestIntegrationOmitDropsTheNamedFields(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	got, err := c.Where("name", "=", "Ada").Omit("email", "_id").One(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Email != "" || !got.ID.IsZero() {
+		t.Errorf("email and _id should be gone: %+v", got)
+	}
+	if got.Name != "Ada" || got.Age != 36 {
+		t.Errorf("everything else should be there: %+v", got)
+	}
+}
+
+func TestIntegrationOmitIDAlongsideSelectIsAcceptedByTheServer(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// The one exception to MongoDB's inclusion/exclusion rule, and the reason
+	// Omit("_id") is let through the build-time check. Only the server can say
+	// the exception is real — including that the two _id entries collapse into
+	// one, since a projection with a repeated key is rejected.
+	got, err := c.Where("name", "=", "Ada").Select("name", "_id").Omit("_id").One(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Ada" || !got.ID.IsZero() || got.Age != 0 {
+		t.Errorf("want name only: %+v", got)
+	}
+}
+
+func TestIntegrationCallerProjectionWinsOverTheQuerys(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// The query's options are applied first, so the caller's replace them
+	// rather than merging — which is also why the mixed-projection error the
+	// server would raise never happens here.
+	got, err := c.Where("name", "=", "Ada").Select("name").All(ctx,
+		options.Find().SetProjection(bson.D{{Key: "email", Value: 1}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	if got[0].Email != "ada@example.com" || got[0].Name != "" {
+		t.Errorf("caller projection should have won: %+v", got[0])
+	}
+
+	one, err := c.Where("name", "=", "Ada").Select("name").One(ctx,
+		options.FindOne().SetProjection(bson.D{{Key: "email", Value: 1}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one.Email != "ada@example.com" || one.Name != "" {
+		t.Errorf("caller projection should have won: %+v", one)
+	}
+}
+
 func TestIntegrationNativeDriverStillWorks(t *testing.T) {
 	ctx := context.Background()
 	c := users(t)
