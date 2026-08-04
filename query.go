@@ -24,6 +24,9 @@ type Query[T any] struct {
 	coll   *mongo.Collection
 	filter bson.M
 	proj   bson.D
+	sort   bson.D
+	skip   int64
+	limit  int64
 	err    error
 
 	// Which kind of projection Select and Omit have built so far, so mixing the
@@ -31,6 +34,11 @@ type Query[T any] struct {
 	// Omit("_id") counts as neither.
 	includes bool
 	excludes bool
+
+	// The error Page leaves behind, reported only if no sort ever arrives. Page
+	// can be called before Sort, so the check belongs at the terminal rather
+	// than in Page.
+	needSort error
 }
 
 // NewQuery builds a query with no collection attached. Chaining,
@@ -40,8 +48,23 @@ func NewQuery[T any]() *Query[T] {
 	return &Query[T]{filter: bson.M{}}
 }
 
-// Err reports the first error recorded while building the query.
-func (q *Query[T]) Err() error { return q.err }
+// Err reports the first error recorded while building the query, including a
+// [Query.Page] that never got a sort.
+func (q *Query[T]) Err() error {
+	if q.err != nil {
+		return q.err
+	}
+	return q.unsorted()
+}
+
+// unsorted reports Page's deferred error while the query still has no sort, so
+// that Sort before Page and Sort after Page both satisfy it.
+func (q *Query[T]) unsorted() error {
+	if q.needSort != nil && len(q.sort) == 0 {
+		return q.needSort
+	}
+	return nil
+}
 
 // fail records the first error and keeps the chain going, so the caller need not
 // check after every step.
@@ -54,8 +77,8 @@ func (q *Query[T]) fail(err error) *Query[T] {
 
 // check reports why this query cannot run, if it cannot.
 func (q *Query[T]) check() error {
-	if q.err != nil {
-		return q.err
+	if err := q.Err(); err != nil {
+		return err
 	}
 	if q.coll == nil {
 		return fmt.Errorf("good: %w", ErrNoCollection)
@@ -136,7 +159,7 @@ func (q *Query[T]) Select(fields ...string) *Query[T] {
 			return q.fail(fmt.Errorf("good: Select(%q): %w", f, ErrMixedProjection))
 		}
 		q.includes = true
-		q.proj = setProj(q.proj, f, 1)
+		q.proj = setKey(q.proj, f, 1)
 	}
 	return q
 }
@@ -164,7 +187,7 @@ func (q *Query[T]) Omit(fields ...string) *Query[T] {
 			}
 			q.excludes = true
 		}
-		q.proj = setProj(q.proj, f, 0)
+		q.proj = setKey(q.proj, f, 0)
 	}
 	return q
 }
@@ -190,6 +213,111 @@ func checkProjField(call, field string) error {
 }
 
 // ---------------------------------------------------------------------------
+// ordering and paging
+// ---------------------------------------------------------------------------
+
+// Sort sets the sort keys in the compact form mongosh uses: a leading "-" is
+// descending, "+" or no sign ascending. The first key is the primary sort.
+//
+//	q.Sort("-created_at", "_id")
+//	// sort {"created_at": -1, "_id": 1}
+//
+// The order the keys are named is the order they are sorted by, which is why the
+// spec is a list of strings and the sort document is a bson.D. Handing the
+// driver a bson.M instead — options.Find().SetSort(bson.M{...}) — compiles and
+// runs, and picks a different primary key from one execution to the next,
+// because Go randomises map iteration.
+//
+// Naming a field twice sets it once, in the position it was first named, so
+// Sort("a", "b").Sort("-a") sorts by a descending then b ascending.
+//
+// A spec with no field name left in it — "", "-", "+" — is [ErrEmptyField]: an
+// empty sort document means no sorting at all, and silently doing nothing is
+// worse than an error. A name beginning with "$" is [ErrReservedField], which
+// rules out $natural; pass that as a driver option instead, which wins anyway:
+//
+//	q.All(ctx, options.Find().SetSort(bson.D{{Key: "$natural", Value: 1}}))
+func (q *Query[T]) Sort(specs ...string) *Query[T] {
+	for _, spec := range specs {
+		field, dir, err := sortKey(spec)
+		if err != nil {
+			return q.fail(err)
+		}
+		q.sort = setKey(q.sort, field, dir)
+	}
+	return q
+}
+
+// SortDoc returns the sort as built so far, in the order the keys were named, or
+// nil if [Query.Sort] was never called. Log it, assert on it in a test, or hand
+// it to a driver call this package does not wrap.
+//
+// It is the query's own slice, not a copy.
+func (q *Query[T]) SortDoc() bson.D { return q.sort }
+
+// Skip discards the first n matching documents. A negative n is [ErrBadPaging];
+// zero is the same as not calling Skip at all.
+//
+// Skipping makes the server scan from the start of the result set and throw the
+// skipped documents away, so a large skip is slow however good the index is. For
+// paging deep into a collection, sort by a unique key and filter on it instead:
+//
+//	q.Where("_id", ">", lastID).Sort("_id").Limit(20)
+func (q *Query[T]) Skip(n int64) *Query[T] {
+	if n < 0 {
+		return q.fail(fmt.Errorf("good: Skip(%d): %w", n, ErrBadPaging))
+	}
+	q.skip = n
+	return q
+}
+
+// Limit caps the number of documents returned. A negative n is [ErrBadPaging];
+// zero is the same as not calling Limit at all, which returns every match.
+//
+// The driver reads a negative limit as "take that many, then close the cursor".
+// This refuses it, since a negative limit is far more often a bug than that
+// request; pass it as a driver option if you mean it:
+//
+//	q.All(ctx, options.Find().SetLimit(-1))
+//
+// Limit has no effect on [Query.One], which asks the server for one document
+// already: the driver's FindOne takes a sort and a skip but no limit.
+func (q *Query[T]) Limit(n int64) *Query[T] {
+	if n < 0 {
+		return q.fail(fmt.Errorf("good: Limit(%d): %w", n, ErrBadPaging))
+	}
+	q.limit = n
+	return q
+}
+
+// Page sets skip and limit from a 1-based page number, so page 2 of 20 per page
+// skips 20 and returns 20.
+//
+//	q.Sort("-created_at", "_id").Page(2, 20)
+//
+// Both arguments must be at least 1, or the query fails with [ErrBadPaging].
+//
+// The query must also have a sort, or it fails with [ErrUnsortedPage]. MongoDB
+// promises nothing about the order of an unsorted query, so unsorted page 2 is
+// not "the second page" of anything — it can repeat or skip documents the next
+// request returns. [Query.Sort] may come before or after Page; the check runs at
+// the terminal.
+//
+// Sort on something unique — _id is the easy choice, as a tiebreaker after the
+// key you actually care about. Paging a sort whose keys have duplicate values
+// leaves the documents inside a run of ties in no fixed order, so a document can
+// appear on two pages, or on none, while the collection is being written to.
+func (q *Query[T]) Page(page, perPage int64) *Query[T] {
+	if page < 1 || perPage < 1 {
+		return q.fail(fmt.Errorf("good: Page(%d, %d): %w", page, perPage, ErrBadPaging))
+	}
+	if q.needSort == nil {
+		q.needSort = fmt.Errorf("good: Page(%d, %d): %w", page, perPage, ErrUnsortedPage)
+	}
+	return q.Skip((page - 1) * perPage).Limit(perPage)
+}
+
+// ---------------------------------------------------------------------------
 // reading
 // ---------------------------------------------------------------------------
 
@@ -201,15 +329,19 @@ func (q *Query[T]) All(ctx context.Context, opts ...options.Lister[options.FindO
 	if err := q.check(); err != nil {
 		return nil, err
 	}
-	if len(q.proj) > 0 {
-		opts = prepend(options.Find().SetProjection(q.proj), opts)
+	if mine := q.findOpts(); mine != nil {
+		opts = prepend(mine, opts)
 	}
 	cur, err := q.coll.Find(ctx, q.filter, opts...)
 	return Decode[T](ctx, cur, err)
 }
 
-// One returns the first match. It returns mongo.ErrNoDocuments — the driver's
-// own sentinel — when nothing matched:
+// One returns the first match, honouring the sort, the skip and the projection —
+// so Sort("age").Skip(1).One(ctx) is "the second youngest". [Query.Limit] has no
+// effect here: the driver's FindOne has no limit to set.
+//
+// It returns mongo.ErrNoDocuments — the driver's own sentinel — when nothing
+// matched:
 //
 //	u, err := users.Where("email", "=", email).One(ctx)
 //	if errors.Is(err, mongo.ErrNoDocuments) { ... }
@@ -218,11 +350,56 @@ func (q *Query[T]) One(ctx context.Context, opts ...options.Lister[options.FindO
 	if err := q.check(); err != nil {
 		return out, err
 	}
-	if len(q.proj) > 0 {
-		opts = prepend(options.FindOne().SetProjection(q.proj), opts)
+	if mine := q.findOneOpts(); mine != nil {
+		opts = prepend(mine, opts)
 	}
 	err := q.coll.FindOne(ctx, q.filter, opts...).Decode(&out)
 	return out, err
+}
+
+// findOpts returns this query's own find options, or nil when it has none to
+// set — a query that shapes nothing sends the driver no options at all.
+func (q *Query[T]) findOpts() *options.FindOptionsBuilder {
+	if !q.shapes() {
+		return nil
+	}
+	o := options.Find()
+	if len(q.sort) > 0 {
+		o.SetSort(q.sort)
+	}
+	if len(q.proj) > 0 {
+		o.SetProjection(q.proj)
+	}
+	if q.skip > 0 {
+		o.SetSkip(q.skip)
+	}
+	if q.limit > 0 {
+		o.SetLimit(q.limit)
+	}
+	return o
+}
+
+// findOneOpts is findOpts for One, which takes no limit.
+func (q *Query[T]) findOneOpts() *options.FindOneOptionsBuilder {
+	if !q.shapes() {
+		return nil
+	}
+	o := options.FindOne()
+	if len(q.sort) > 0 {
+		o.SetSort(q.sort)
+	}
+	if len(q.proj) > 0 {
+		o.SetProjection(q.proj)
+	}
+	if q.skip > 0 {
+		o.SetSkip(q.skip)
+	}
+	return o
+}
+
+// shapes reports whether anything was set that shapes the result.
+func (q *Query[T]) shapes() bool {
+	return len(q.sort) > 0 || len(q.proj) > 0 || q.skip > 0 || q.limit > 0
 }
 
 // prepend puts this query's own options before the caller's, so a caller

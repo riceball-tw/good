@@ -35,6 +35,18 @@ var (
 	// not an error.
 	ErrMixedProjection = errors.New("cannot mix Select and Omit in one projection")
 
+	// ErrBadPaging means a paging value cannot mean anything: a negative
+	// [Query.Skip] or [Query.Limit], or a [Query.Page] argument below 1. A page
+	// of 0 is refused rather than read as the first page, since it usually means
+	// an unvalidated query string reached the call.
+	ErrBadPaging = errors.New("paging value out of range")
+
+	// ErrUnsortedPage means [Query.Page] was used on a query with no sort. Page
+	// numbers only mean something in an order, and MongoDB gives no guarantee
+	// about the order of an unsorted query, so pages could overlap or skip
+	// documents between one request and the next.
+	ErrUnsortedPage = errors.New("paging needs a sort")
+
 	// ErrNoCollection means a query built by [NewQuery] reached a terminal
 	// method. Such a query can be built and inspected, but not run.
 	ErrNoCollection = errors.New("query has no collection")

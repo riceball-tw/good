@@ -34,13 +34,13 @@ func show(filter bson.M) string {
 	return string(b)
 }
 
-// showProj renders a projection the way you would have written it by hand.
-// Printing a bson.D gives Extended JSON, where 1 comes out as
+// showD renders a projection or a sort the way you would have written it by
+// hand. Printing a bson.D gives Extended JSON, where 1 comes out as
 // {"$numberInt":"1"}; the order, which is the point of a bson.D, is the same
 // either way.
-func showProj(proj bson.D) string {
-	parts := make([]string, 0, len(proj))
-	for _, e := range proj {
+func showD(d bson.D) string {
+	parts := make([]string, 0, len(d))
+	for _, e := range d {
 		parts = append(parts, fmt.Sprintf("%q: %v", e.Key, e.Value))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
@@ -225,7 +225,7 @@ func ExampleQuery_Select() {
 		Where("age", ">=", 18).
 		Select("name", "email")
 
-	fmt.Println(showProj(q.Projection()))
+	fmt.Println(showD(q.Projection()))
 	// Output: {"name": 1, "email": 1}
 }
 
@@ -234,7 +234,7 @@ func ExampleQuery_Select() {
 func ExampleQuery_Omit() {
 	q := good.NewQuery[User]().Omit("password_hash", "internal_note")
 
-	fmt.Println(showProj(q.Projection()))
+	fmt.Println(showD(q.Projection()))
 	// Output: {"password_hash": 0, "internal_note": 0}
 }
 
@@ -243,7 +243,7 @@ func ExampleQuery_Omit() {
 func ExampleQuery_Omit_id() {
 	q := good.NewQuery[User]().Select("name", "email").Omit("_id")
 
-	fmt.Println(showProj(q.Projection()))
+	fmt.Println(showD(q.Projection()))
 	fmt.Println(q.Err())
 	// Output:
 	// {"name": 1, "email": 1, "_id": 0}
@@ -270,8 +270,131 @@ func ExampleQuery_Select_mixed() {
 func ExampleQuery_Projection() {
 	q := good.NewQuery[User]().Select("name").Omit("_id")
 
-	fmt.Println(showProj(q.Projection()))
+	fmt.Println(showD(q.Projection()))
 	// Output: {"name": 1, "_id": 0}
+}
+
+// Sort takes the compact spec mongosh uses: a leading "-" is descending, "+" or
+// nothing ascending. The keys are sorted by in the order they are named, which is
+// why the sort is a bson.D — a bson.M would give the driver a different primary
+// key from one run to the next.
+func ExampleQuery_Sort() {
+	q := good.NewQuery[User]().Sort("-created_at", "_id")
+
+	fmt.Println(showD(q.SortDoc()))
+	// Output: {"created_at": -1, "_id": 1}
+}
+
+// Naming a key twice sets it once, in the position it was first named, so the
+// primary sort does not move under the caller.
+func ExampleQuery_Sort_repeated() {
+	q := good.NewQuery[User]().Sort("age", "name").Sort("-age")
+
+	fmt.Println(showD(q.SortDoc()))
+	// Output: {"age": -1, "name": 1}
+}
+
+// A spec with no field name left in it is an error: an empty sort document means
+// no sorting at all, and looking sorted while doing nothing is worse than a
+// refusal.
+func ExampleQuery_Sort_emptyField() {
+	q := good.NewQuery[User]().Sort("-")
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrEmptyField))
+	// Output:
+	// good: Sort("-"): empty field name
+	// true
+}
+
+// SortDoc returns the bson.D built so far — for a log line, a test assertion, or
+// a driver call this package does not wrap. It is nil until Sort is called.
+//
+// It is the query's own slice, not a copy.
+func ExampleQuery_SortDoc() {
+	q := good.NewQuery[User]().Sort("-age")
+
+	fmt.Println(showD(q.SortDoc()))
+	// Output: {"age": -1}
+}
+
+// Skip discards the first n matches. Skipping makes the server scan and throw
+// away everything before n, so a large skip is slow whatever the index; see
+// [Query.Limit] for the shape to page deep with.
+func ExampleQuery_Skip() {
+	users := good.Coll[User](db.Collection("users"))
+
+	rest, err := users.Query().Sort("name").Skip(10).All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(len(rest))
+}
+
+// Limit caps how many documents come back. Sorted by a unique key and filtered
+// on it, it is also the whole of cursor paging — the alternative the MongoDB
+// manual recommends over a skip that grows with the page number.
+func ExampleQuery_Limit() {
+	users := good.Coll[User](db.Collection("users"))
+
+	var lastID any
+	for {
+		q := users.Query().Sort("_id").Limit(20)
+		if lastID != nil {
+			q = q.Where("_id", ">", lastID)
+		}
+		page, err := q.All(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		lastID = page[len(page)-1].ID
+	}
+}
+
+// Page sets skip and limit from a 1-based page number, so the (page-1)*perPage
+// arithmetic is written once rather than at every call site.
+func ExampleQuery_Page() {
+	users := good.Coll[User](db.Collection("users"))
+
+	// Sort on something unique — _id as a tiebreaker after the key you care
+	// about — or documents can appear on two pages, or on none, while the
+	// collection is being written to.
+	page, err := users.Query().Sort("-created_at", "_id").Page(2, 20).All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(len(page))
+}
+
+// A page number below 1 is refused rather than read as the first page, since it
+// usually means an unvalidated query string reached the call.
+func ExampleQuery_Page_badArgument() {
+	q := good.NewQuery[User]().Sort("_id").Page(0, 20)
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrBadPaging))
+	// Output:
+	// good: Page(0, 20): paging value out of range
+	// true
+}
+
+// Paging an unsorted query is refused too. MongoDB promises nothing about the
+// order of an unsorted query, so its page 2 is not the second page of anything:
+// pages can overlap or skip documents between one request and the next. Sort may
+// come before or after Page.
+func ExampleQuery_Page_unsorted() {
+	q := good.NewQuery[User]().Page(2, 20)
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrUnsortedPage))
+	fmt.Println(q.Sort("_id").Err())
+	// Output:
+	// good: Page(2, 20): paging needs a sort
+	// true
+	// <nil>
 }
 
 // All decodes every match. The result is never nil, so an empty match encodes

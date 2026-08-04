@@ -89,13 +89,16 @@ func overlaps(a, b bson.M) bool {
 	return false
 }
 
-// setProj adds {field: value} to a projection document, in the order fields
-// were first named — the driver marshals a bson.D as written, and a projection
-// document with the same key twice is one MongoDB rejects. Naming a field again
-// therefore overwrites its value where it already is, which is also what makes
-// Select("name", "_id") followed by Omit("_id") mean {"name": 1, "_id": 0}
-// rather than a document with two _id keys.
-func setProj(d bson.D, field string, value int) bson.D {
+// setKey adds {field: value} to a projection or sort document, in the order
+// fields were first named — the driver marshals a bson.D as written, and MongoDB
+// rejects either document if it names a key twice: "Path collision at _id" for a
+// projection, "$sort key must not contain duplicate keys" for a sort.
+//
+// Naming a field again therefore overwrites its value where it already is, which
+// is what makes Select("name", "_id") followed by Omit("_id") mean
+// {"name": 1, "_id": 0} rather than a document with two _id keys, and
+// Sort("a", "b") followed by Sort("-a") mean {a: -1, b: 1} with a still primary.
+func setKey(d bson.D, field string, value int) bson.D {
 	for i := range d {
 		if d[i].Key == field {
 			d[i].Value = value
@@ -103,6 +106,34 @@ func setProj(d bson.D, field string, value int) bson.D {
 		}
 	}
 	return append(d, bson.E{Key: field, Value: value})
+}
+
+// sortKey parses one compact sort spec into a field name and a direction: a
+// leading "-" is descending, "+" or no sign ascending. Spaces around the spec
+// and around the name are forgiven, so "- name" sorts by "name".
+//
+// A spec with no name left — "", "   ", "-", "+ " — is [ErrEmptyField]: an empty
+// sort document is no sort at all, which would read as sorting that silently did
+// nothing. A name beginning with "$" is [ErrReservedField], as in [Query.Where]
+// and [Query.Select].
+func sortKey(spec string) (string, int, error) {
+	s := strings.TrimSpace(spec)
+	dir := 1
+	switch {
+	case s == "":
+		return "", 0, fmt.Errorf("good: Sort: %w", ErrEmptyField)
+	case s[0] == '-':
+		dir, s = -1, strings.TrimSpace(s[1:])
+	case s[0] == '+':
+		s = strings.TrimSpace(s[1:])
+	}
+	if s == "" {
+		return "", 0, fmt.Errorf("good: Sort(%q): %w", spec, ErrEmptyField)
+	}
+	if strings.HasPrefix(s, "$") {
+		return "", 0, fmt.Errorf("good: Sort(%q): %w", spec, ErrReservedField)
+	}
+	return s, dir, nil
 }
 
 // andList returns the existing $and branches, ready to append to. Nothing in

@@ -3,6 +3,7 @@ package good_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -540,6 +541,208 @@ func TestProjectionIsTheQueryOwnSlice(t *testing.T) {
 	q := q().Select("name")
 	q.Projection()[0].Value = 0
 	eq(t, q.Projection(), bson.D{{Key: "name", Value: 0}})
+}
+
+// ---------------------------------------------------------------------------
+// ordering and paging
+// ---------------------------------------------------------------------------
+
+func TestSortIsUnsetUntilAskedFor(t *testing.T) {
+	if got := q().SortDoc(); got != nil {
+		t.Errorf("want nil, got %#v", got)
+	}
+}
+
+func TestSortKeepsTheOrderKeysWereNamed(t *testing.T) {
+	// The whole point of a string spec: a key's position is its priority, and a
+	// bson.M would hand the driver a different primary key every run.
+	eq(t, q().Sort("-createdAt", "+name", "age").SortDoc(), bson.D{
+		{Key: "createdAt", Value: -1},
+		{Key: "name", Value: 1},
+		{Key: "age", Value: 1},
+	})
+}
+
+func TestSortAcrossCallsAccumulates(t *testing.T) {
+	eq(t, q().Sort("-age").Sort("name").SortDoc(), bson.D{
+		{Key: "age", Value: -1},
+		{Key: "name", Value: 1},
+	})
+}
+
+func TestNamingASortKeyTwiceSetsItOnce(t *testing.T) {
+	// Same reason as the projection: one key, in the position it was first
+	// named, so the primary sort does not move under the caller.
+	eq(t, q().Sort("a", "b").Sort("-a").SortDoc(), bson.D{
+		{Key: "a", Value: -1},
+		{Key: "b", Value: 1},
+	})
+}
+
+func TestSortForgivesSpacesAroundTheSign(t *testing.T) {
+	eq(t, q().Sort("  -  name  ", " age ").SortDoc(), bson.D{
+		{Key: "name", Value: -1},
+		{Key: "age", Value: 1},
+	})
+}
+
+func TestSortRejectsSpecsWithNoFieldLeft(t *testing.T) {
+	// An empty sort document is no sorting at all, which would read as sorting
+	// that silently did nothing.
+	for _, tc := range []struct {
+		name string
+		spec string
+		want error
+	}{
+		{"blank", "", good.ErrEmptyField},
+		{"spaces", "   ", good.ErrEmptyField},
+		{"minus only", "-", good.ErrEmptyField},
+		{"plus only", "+", good.ErrEmptyField},
+		{"minus and spaces", "-  ", good.ErrEmptyField},
+		{"reserved", "$natural", good.ErrReservedField},
+		{"reserved descending", "-$natural", good.ErrReservedField},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := q().Sort(tc.spec).Err()
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("want %v, got %v", tc.want, err)
+			}
+			msg := err.Error()
+			if strings.Count(msg, "good: ") != 1 {
+				t.Errorf("package name should appear once: %q", msg)
+			}
+			if !strings.HasPrefix(msg, "good: Sort") {
+				t.Errorf("message should name the call: %q", msg)
+			}
+		})
+	}
+
+	// A "$" anywhere but the front is an ordinary character, and dotted paths
+	// sort by a subdocument field.
+	if err := q().Sort("meta.a$b", "-pref.theme").Err(); err != nil {
+		t.Errorf("ordinary field names: %v", err)
+	}
+}
+
+func TestARejectedSortKeyIsNotAdded(t *testing.T) {
+	eq(t, q().Sort("name", "$natural").SortDoc(), bson.D{{Key: "name", Value: 1}})
+}
+
+func TestSortWithNoSpecsDoesNothing(t *testing.T) {
+	got := q().Sort()
+	if err := got.Err(); err != nil {
+		t.Fatalf("Sort(): %v", err)
+	}
+	if got.SortDoc() != nil {
+		t.Errorf("want nil, got %#v", got.SortDoc())
+	}
+}
+
+func TestSortIsTheQueryOwnSlice(t *testing.T) {
+	// Documented, same as Filter and Projection.
+	q := q().Sort("name")
+	q.SortDoc()[0].Value = -1
+	eq(t, q.SortDoc(), bson.D{{Key: "name", Value: -1}})
+}
+
+func TestSkipAndLimitRejectNegatives(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		build func() *good.Query[User]
+	}{
+		{"Skip", func() *good.Query[User] { return q().Skip(-1) }},
+		{"Limit", func() *good.Query[User] { return q().Limit(-1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.build().Err()
+			if !errors.Is(err, good.ErrBadPaging) {
+				t.Fatalf("want ErrBadPaging, got %v", err)
+			}
+			msg := err.Error()
+			if strings.Count(msg, "good: ") != 1 {
+				t.Errorf("package name should appear once: %q", msg)
+			}
+			if !strings.Contains(msg, tc.name+"(-1)") {
+				t.Errorf("message should name the call and its argument: %q", msg)
+			}
+		})
+	}
+}
+
+func TestPageRejectsArgumentsBelowOne(t *testing.T) {
+	// sunday-driver validated perPage and let page through, so Page(0, 10) sent
+	// the server a skip of -10.
+	for _, tc := range []struct {
+		name          string
+		page, perPage int64
+	}{
+		{"page zero", 0, 10},
+		{"perPage zero", 1, 0},
+		{"both negative", -1, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := q().Sort("_id").Page(tc.page, tc.perPage).Err()
+			if !errors.Is(err, good.ErrBadPaging) {
+				t.Fatalf("want ErrBadPaging, got %v", err)
+			}
+			if want := fmt.Sprintf("Page(%d, %d)", tc.page, tc.perPage); !strings.Contains(err.Error(), want) {
+				t.Errorf("message should name the call and its arguments: %q", err)
+			}
+		})
+	}
+}
+
+func TestPageNeedsASort(t *testing.T) {
+	// MongoDB promises nothing about the order of an unsorted query, so page 2
+	// of one is not the second page of anything.
+	err := q().Page(2, 20).Err()
+	if !errors.Is(err, good.ErrUnsortedPage) {
+		t.Fatalf("want ErrUnsortedPage, got %v", err)
+	}
+	msg := err.Error()
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name should appear once: %q", msg)
+	}
+	if !strings.Contains(msg, "Page(2, 20)") {
+		t.Errorf("message should name the call and its arguments: %q", msg)
+	}
+}
+
+func TestPageIsSatisfiedBySortInEitherOrder(t *testing.T) {
+	if err := q().Sort("_id").Page(2, 20).Err(); err != nil {
+		t.Errorf("Sort then Page: %v", err)
+	}
+	if err := q().Page(2, 20).Sort("_id").Err(); err != nil {
+		t.Errorf("Page then Sort: %v", err)
+	}
+}
+
+func TestSkipAndLimitDoNotNeedASort(t *testing.T) {
+	// "Any twenty documents" is a real request; only page numbers need an order.
+	if err := q().Skip(10).Limit(20).Err(); err != nil {
+		t.Errorf("Skip and Limit without a sort: %v", err)
+	}
+}
+
+func TestUnsortedPageReachesTheTerminalMethods(t *testing.T) {
+	ctx := context.Background()
+	c := offline(t)
+
+	if _, err := c.Query().Page(2, 20).All(ctx); !errors.Is(err, good.ErrUnsortedPage) {
+		t.Errorf("All: want ErrUnsortedPage, got %v", err)
+	}
+	if _, err := c.Query().Page(2, 20).One(ctx); !errors.Is(err, good.ErrUnsortedPage) {
+		t.Errorf("One: want ErrUnsortedPage, got %v", err)
+	}
+}
+
+func TestBuildErrorOutranksTheUnsortedPage(t *testing.T) {
+	// The build error names a call the caller got wrong; the missing sort is a
+	// consequence of a chain that already failed.
+	err := q().Where("age", "bogus", 1).Page(2, 20).Err()
+	if !errors.Is(err, good.ErrBadOperator) {
+		t.Fatalf("want ErrBadOperator, got %v", err)
+	}
 }
 
 // ---------------------------------------------------------------------------

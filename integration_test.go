@@ -52,6 +52,15 @@ func seed(t *testing.T, c good.Collection[User]) {
 	}
 }
 
+// names is what an ordering assertion is really about.
+func names(us []User) []string {
+	out := make([]string, 0, len(us))
+	for _, u := range us {
+		out = append(out, u.Name)
+	}
+	return out
+}
+
 func TestIntegrationAll(t *testing.T) {
 	ctx := context.Background()
 	c := users(t)
@@ -333,6 +342,114 @@ func TestIntegrationCallerProjectionWinsOverTheQuerys(t *testing.T) {
 	if one.Email != "ada@example.com" || one.Name != "" {
 		t.Errorf("caller projection should have won: %+v", one)
 	}
+}
+
+func TestIntegrationSortOrdersOnTheServer(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Insertion order is Ada, Bob, Cleo, so an age sort has to move them.
+	got, err := c.Query().Sort("-age").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Cleo", "Ada", "Bob"})
+
+	// A tie on the primary key is what proves the second key is secondary, and
+	// that the order the keys were named is the order the server sorts by.
+	if _, err := c.InsertAll(ctx, []User{{Name: "Ann", Age: 36}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.Query().Sort("-age", "name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Cleo", "Ada", "Ann", "Bob"})
+
+	got, err = c.Query().Sort("-age", "-name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Cleo", "Ann", "Ada", "Bob"})
+}
+
+func TestIntegrationPage(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Three documents, two per page: page 2 is Cleo alone.
+	got, err := c.Query().Sort("name").Page(2, 2).All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Cleo"})
+
+	// Past the end is an empty result, not an error.
+	got, err = c.Query().Sort("name").Page(3, 2).All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestIntegrationOneHonoursSortAndSkip(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// The second name in order, which is what makes Skip on One worth having.
+	got, err := c.Query().Sort("name").Skip(1).One(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "Bob" {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+func TestIntegrationCallerSortWinsOverTheQuerys(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	got, err := c.Query().Sort("-age").All(ctx,
+		options.Find().SetSort(bson.D{{Key: "age", Value: 1}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Bob", "Ada", "Cleo"})
+}
+
+func TestIntegrationKeysetPagingWalksEveryDocumentOnce(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// The alternative the MongoDB manual recommends over a growing skip, and the
+	// reason this package ships no cursor-paging API: Where, Sort and Limit are
+	// already it. Two at a time over three documents, no overlap and no gap.
+	var walked []string
+	var last any
+	for {
+		q := c.Query().Sort("_id").Limit(2)
+		if last != nil {
+			q = q.Where("_id", ">", last)
+		}
+		page, err := q.All(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		walked = append(walked, names(page)...)
+		last = page[len(page)-1].ID
+	}
+	eq(t, walked, []string{"Ada", "Bob", "Cleo"})
 }
 
 func TestIntegrationNativeDriverStillWorks(t *testing.T) {

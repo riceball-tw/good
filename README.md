@@ -195,6 +195,54 @@ Both directions error. The one exception MongoDB allows is the one exception thi
 users.Query().Select("name", "_id").Omit("_id")   // fine: {"name": 1, "_id": 0}
 ```
 
+### 9. The two-key sort that changes its mind between runs
+
+A sort document is *ordered*: the first key is the primary sort, the second breaks its ties. A `bson.M`
+has no order, and Go randomises map iteration:
+
+```go
+options.Find().SetSort(bson.M{"created_at": -1, "_id": 1})
+// sometimes sorts by created_at, sometimes by _id first
+```
+
+No error, no warning — it compiles, it runs, and the primary key differs from one execution to the
+next. The fix is `bson.D{{Key: "created_at", Value: -1}, {Key: "_id", Value: 1}}`, five words of
+ceremony per key, which is why the `bson.M` keeps getting written instead.
+
+```go
+users.Query().Sort("-created_at", "_id")
+// sort {"created_at": -1, "_id": 1}, in that order, every run
+```
+
+A leading `-` is descending. The order you name the keys is the order they are sorted by, because a
+list of strings has one.
+
+### 10. Page 2 that shows you row 19 again
+
+```go
+skip := (page - 1) * perPage             // page 0 → skip -20
+opt := options.Find().SetSkip(skip).SetLimit(perPage)
+coll.Find(ctx, filter, opt)              // and no sort at all
+```
+
+Three bugs live here, and the driver takes all three. `page` arriving as `0` from an unvalidated query
+string sends a negative skip. The arithmetic is retyped at every endpoint that pages. And with no sort,
+[MongoDB promises nothing][skip] about the order documents come back in, so "page 2" is not the second
+page of anything: a document can appear twice, or never, between two requests.
+
+```go
+users.Query().Sort("-created_at", "_id").Page(2, 20)   // skip 20, limit 20
+
+users.Query().Page(2, 20)      // good: Page(2, 20): paging needs a sort
+users.Query().Sort("_id").Page(0, 20)  // good: Page(0, 20): paging value out of range
+```
+
+`Page` is 1-based, refuses either argument below 1, and refuses to page a query with no sort at all.
+Sort on something unique — `_id` as a tiebreaker after the key you care about — or ties still shift
+under concurrent writes.
+
+[skip]: https://www.mongodb.com/docs/manual/reference/method/cursor.skip/
+
 ## "Why not just use the driver?"
 
 Goo Driver IS MongoDB Go driver extended with a fluent builder API. You are. That is the point of the design, and it is what separates this from an ORM:
@@ -278,7 +326,7 @@ func main() {
 
 ## The whole API
 
-That heading is literal. This is all of it — two types, fourteen functions and methods, six sentinel
+That heading is literal. This is all of it — two types, nineteen functions and methods, eight sentinel
 errors — and every snippet below has a compiled counterpart in `example_test.go`, so the documentation
 cannot silently drift from the code.
 
@@ -350,6 +398,66 @@ Field names follow the same rules as in `Where`: used exactly as given, so `Sele
 and the positional `Select("tags.$")` work, while blank (`ErrEmptyField`) and `$`-prefixed
 (`ErrReservedField`) names are refused.
 
+### `Sort` — which order they come back in
+
+```go
+users.Query().Sort("-created_at", "_id")
+// sort {"created_at": -1, "_id": 1}
+```
+
+A leading `-` is descending, `+` or nothing ascending. The keys are sorted by in the order you name
+them, so the first is the primary sort — which is the reason for the string spec: a `bson.M` would give
+the driver a different primary key every run.
+
+Naming a key twice sets it once, in the position it was first named, so `Sort("a", "b").Sort("-a")` is
+`{a: -1, b: 1}` and the primary sort does not move.
+
+A spec with no field name left — `""`, `"-"`, `"+"` — is `ErrEmptyField`, because an empty sort
+document means no sorting at all while reading as though sorting was set. A `$`-prefixed name is
+`ErrReservedField`, which rules out `$natural`; pass that as a driver option, which wins anyway.
+
+### `Skip`, `Limit` and `Page` — how many, from where
+
+```go
+users.Query().Sort("name").Skip(10).Limit(20)
+users.Query().Sort("-created_at", "_id").Page(2, 20)   // skip 20, limit 20
+```
+
+`Page` is 1-based. Either argument below 1 is `ErrBadPaging` — a page of `0` is refused rather than
+read as the first page, since it usually means an unvalidated query string reached the call — and a
+negative `Skip` or `Limit` is the same error. Zero means unset for both, which is what the driver
+already reads a limit of 0 as.
+
+Paging a query with no sort is `ErrUnsortedPage`. `Sort` may come before or after `Page`; the check
+runs at the terminal method.
+
+```go
+users.Query().Page(2, 20)              // ErrUnsortedPage
+users.Query().Sort("_id").Page(2, 20)  // fine
+```
+
+Sort on something unique. `_id` is the easy choice, as a tiebreaker after the key you actually care
+about: [the manual's warning][skip] is that documents inside a run of tied values come back in no fixed
+order, so one can appear on two pages, or on none, while the collection is being written to.
+
+Two more things the manual says, worth repeating here. A skip makes the server scan and discard
+everything before it, so it gets slower as the page number grows. And the [recommended alternative][skip]
+for deep paging is a range query on a unique key, which needs nothing this package does not already
+have:
+
+```go
+// Offset paging: fine for a few pages, and it can jump straight to page 40.
+page, err := users.Query().Sort("-created_at", "_id").Page(2, 20).All(ctx)
+
+// Cursor paging: no skip at all, so page 40 costs what page 1 costs. Each
+// request carries the last _id it saw instead of a page number.
+page, err := users.Query().Where("_id", ">", lastID).Sort("_id").Limit(20).All(ctx)
+```
+
+That is the whole of it, which is why there is no `After()` and no page-token type: cursor paging is
+`Where` plus `Sort` plus `Limit`. A compound cursor — "the same `created_at`, then a bigger `_id`" —
+needs `$or`, so for now pass that filter to a driver call or write it with `bson.M`.
+
 ### Reading
 
 ```go
@@ -361,11 +469,14 @@ if errors.Is(err, mongo.ErrNoDocuments) {          // the driver's own sentinel
 }
 ```
 
-Both take driver options as trailing arguments:
+`One` honours the sort, the skip and the projection, so `Sort("age").Skip(1).One(ctx)` is the second
+youngest. `Limit` has no effect on it: the driver's `FindOne` has no limit to set.
+
+Both take driver options as trailing arguments, applied after the query's own so they win:
 
 ```go
-users.Query().All(ctx,
-    options.Find().SetLimit(20).SetSort(bson.D{{Key: "name", Value: 1}}))
+users.Query().Sort("-age").All(ctx,
+    options.Find().SetSort(bson.D{{Key: "name", Value: 1}}))   // sorted by name
 ```
 
 ### `InsertAll` — a typed slice
@@ -408,6 +519,15 @@ Ordered, as written, and `nil` until `Select` or `Omit` is called — no project
 an empty document, which MongoDB would read as "include nothing but `_id`". The query's own slice,
 not a copy.
 
+### `SortDoc` — see what you built
+
+```go
+s := users.Query().Sort("-created_at", "_id").SortDoc()
+// bson.D{{Key: "created_at", Value: -1}, {Key: "_id", Value: 1}}
+```
+
+Same contract: ordered as written, `nil` until `Sort` is called, the query's own slice.
+
 ### `NewQuery` — a query with no collection
 
 For unit tests, as in bug #6 above. Terminal methods return `ErrNoCollection`.
@@ -428,6 +548,8 @@ users.Where("age", "bogus", 1).All(ctx)
 | `good.ErrEmptyField` | a field name was blank or only spaces |
 | `good.ErrReservedField` | a field name began with `$` |
 | `good.ErrMixedProjection` | `Select` and `Omit` were combined on one query |
+| `good.ErrBadPaging` | a negative `Skip` or `Limit`, or a `Page` argument below 1 |
+| `good.ErrUnsortedPage` | `Page` was used on a query with no sort |
 | `good.ErrNoCollection` | a query from `NewQuery` reached a terminal method |
 | `good.ErrNilCursor` | `Decode` was handed a nil cursor and no error |
 
@@ -440,9 +562,9 @@ that failed, so it reads as one sentence. If several build steps fail, the first
 
 Deliberately, and worth knowing before you adopt it:
 
-- **No sort, skip, limit or paging.** Pass them as driver options —
-  `All(ctx, options.Find().SetSort(bson.D{{Key: "age", Value: -1}}).SetLimit(20))`. Projection is the
-  one find option with a builder here, because it is the one whose mistakes are silent.
+- **No cursor-paging API.** No `After()`, no opaque page token, no `{items, total, pages}` result type.
+  Cursor paging is `Where("_id", ">", lastID).Sort("_id").Limit(n)` — the manual's own recipe, already
+  expressible — and a total count is a second query this package will not hide from you.
 - **No update, delete, count or aggregate builders.** Use the embedded driver with your built filter —
   `users.UpdateMany(ctx, q.Filter(), update)`, `users.CountDocuments(ctx, q.Filter())`,
   `users.Aggregate(ctx, pipeline)`. The filter builder is the part worth having; the rest is already

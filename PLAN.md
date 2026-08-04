@@ -99,20 +99,10 @@ Integration: insert 3 docs, `All` with a filter, `One`, `mongo.ErrNoDocuments` o
 
 ### Slice 2 — result shaping
 
-Split in two. **Slice 2a — projection: done** (`Select`, `Omit`, `Projection`, `setProj`,
-`ErrMixedProjection`, the `includes`/`excludes` state, and `prepend` going live). See the decisions
-log below.
-
-Still to ship — **slice 2b — ordering and paging**: `Sort` (compact `-field` spec, order preserved),
-`Skip`, `Limit`, `Page`, `sortDoc`.
-
-Review: `Page` errors on both `page < 1` and `perPage < 1` (sunday-driver fixed the earlier
-asymmetry — keep both erroring). `Omit("_id")` is the one exclusion allowed alongside `Select`;
-verify the state machine allows exactly that and nothing more.
-
-Tests: `Sort("-a","+b","c")` → `{a:-1, b:1, c:1}` in order; empty and `"-"`-only specs error;
-`Select`+`Omit` mix errors both directions; `Omit("_id")` after `Select` is fine; `Page(2,10)` →
-skip 20 limit 10; `Page(0,10)` and `Page(1,0)` error.
+Split in two, both **done**. **Slice 2a — projection** (`Select`, `Omit`, `Projection`, `setProj`,
+`ErrMixedProjection`, the `includes`/`excludes` state, and `prepend` going live). **Slice 2b —
+ordering and paging** (`Sort`, `SortDoc`, `Skip`, `Limit`, `Page`, `sortKey`, `setProj` widened to
+`setKey`, `ErrBadPaging`, `ErrUnsortedPage`, `findOpts`/`findOneOpts`). See the decisions log below.
 
 ### Slice 3 — id lookup
 
@@ -198,6 +188,12 @@ belong here for symmetry (cheap to add, currently absent).
 
 Tests: double `Or`; `Raw` merges rather than replaces; `$near` passthrough; each remaining operator.
 
+Carried in from slice 2b: `Or` is what makes a **compound** cursor page expressible —
+`(created_at < c) ∨ (created_at = c ∧ _id > i)`, the shape needed when the sort key is not unique on its
+own. Single-key cursor paging already works without it (`Where` + `Sort` + `Limit`). Add that example to
+the README's paging section when this slice lands, and decide then whether it is common enough to earn a
+helper — the answer in slice 2b was no.
+
 ### Slice 8 — Clone
 
 Ship: `Clone`, `deepCopy`.
@@ -252,6 +248,9 @@ Integration: `$group` through `Aggregate[row]`.
   **Do not copy sunday-driver's stale claims:** it advertised "around 700 lines" for a 983-line
   package and "Go 1.23+" against a `go 1.26.5` directive. Cite no line count at all, or generate it
   at release time.
+- `String()` renders the filter, the sort, the skip, the limit and the projection — sunday-driver's
+  `filter={"age":{"$gte":18}} sort={"age":-1} limit=20`, plus `proj=` and `skip=`, each omitted when
+  unset.
 - `String()` must render with **sorted** keys. Printing a `bson.M` uses the driver's Extended JSON
   in Go map order, which differs run to run (measured: 8 distinct renderings of one 4-key filter in
   200 calls), so an unsorted `String()` cannot be asserted on and reads differently in every log
@@ -337,6 +336,60 @@ projection of their own, so the caller's options go after it. A caller's project
 *replaces* the query's rather than merging with it — which is also why passing one cannot produce the
 mixed-projection error the build-time check exists to prevent.
 
+**Slice 2b, offset paging only; cursor paging is documentation.** MongoDB's own answer to deep paging
+([`cursor.skip()`](https://www.mongodb.com/docs/manual/reference/method/cursor.skip/)) is a range query
+on a unique key — `Where("_id", ">", last).Sort("_id").Limit(n)` — which `good` already expresses. So
+no `After()`, no page-token codec, no `{items, total, pages}` type: the recipe ships as a README section
+and an integration test that walks a collection with it. A compound cursor ("same `created_at`, bigger
+`_id`") needs `$or`, which is slice 7; note it there rather than pulling `Or` forward.
+
+**Slice 2b, `Page` requires a sort** (`ErrUnsortedPage`). The manual's warning is that skip+sort without
+a unique key gives inconsistent page boundaries; uniqueness cannot be checked from here — the package
+cannot see a unique index — but *no sort at all* can, and unsorted paging has no defined meaning rather
+than a risky one. So the check is the provable half, and uniqueness is a doc note naming `_id`. It lives
+in `check()`/`Err()` via a deferred error on the query, not in `Page`, so `Sort` before `Page` and `Sort`
+after `Page` both satisfy it — and every later terminal (`Count`, `Exists`, `Iter`) inherits it for free.
+`Skip`/`Limit` alone stay unrestricted: "any twenty documents" is a real request; only a page *number*
+implies an order.
+
+**Slice 2b, negative `Skip` and `Limit` both error** (`ErrBadPaging`, shared with `Page`'s two range
+checks). A negative skip has no meaning and the server rejects it. A negative limit does have one — the
+driver reads it as "take that many, then close the cursor" — and this refuses it anyway, on the grounds
+that it is far more often a bug than that request; `options.Find().SetLimit(-1)` still gets it, and wins.
+The alternative considered was passing both through as sunday-driver does, which keeps `Page` the only
+validating call and leaves a build-time-catchable negative skip to the server.
+
+**Slice 2b, `$`-prefixed sort keys refused** (`ErrReservedField`, as in `Where`/`Select`/`Omit`). Unlike
+the projection case the server would *accept* `{$natural: 1}`, so this is a real capability moved to the
+hatch — `options.Find().SetSort(bson.D{{Key: "$natural", Value: 1}})`, which wins anyway. Bought with it:
+`Sort("$nme")` is a build error rather than a server one, and `Sort` is not the one builder in the
+package that lets `$` through.
+
+**Slice 2b, `setProj` widened to `setKey`, and `sortDoc` became `sortKey`.** Upstream `Sort` appends to
+`q.sort`, so `Sort("a").Sort("-a")` builds a sort document with two `a` keys — the same defect slice 2a
+fixed for projections, and verified against mongo:8 the same way: the server rejects it with
+`(Location7472500) $sort key must not contain duplicate keys (duplicate: 'a')`, so the upstream shape
+does not run at all. One helper now enforces "a `bson.D` this package builds has no duplicate keys"
+for both, which is why the parser is per-spec (`sortKey`) rather than per-document: `Sort` merges into
+the sort already there. Consequence, documented and tested: a repeated key keeps its original position,
+so the primary sort does not move. `sortKey` also trims a second time after stripping the sign —
+upstream's `"- name"` yields the key `" name"`.
+
+**Slice 2b, `One` ignores `Limit`.** `options.FindOneOptionsBuilder` has `SetSort`, `SetSkip` and
+`SetProjection` but no `SetLimit`, so a limit on a query reaching `One` is inert. Documented rather than
+an error, so a query built once and used both ways — and a `Clone` of a paged query in slice 8 — still
+runs. `One` does honour sort and skip, which is what makes `Sort("age").Skip(1).One(ctx)` mean "the
+second youngest".
+
+**Slice 2b, `SortDoc()` rather than a second meaning for `Sort()`.** Same reasoning as `Projection()` in
+2a: it is what makes the sort assertable without a server, and the escape hatch for a driver call this
+package does not wrap. `Sort` is the builder, so the accessor needed its own name.
+
+**Slice 2b, `All`/`One` build one options value.** The per-terminal `findOpts`/`findOneOpts` return `nil`
+when the query shapes nothing, so a bare query still sends the driver no options at all and the caller's
+slice is forwarded untouched. Four `prepend` calls would have worked too; one options value keeps the
+"caller wins" story in exactly one place per terminal.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -346,7 +399,10 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 | `Clone` shallow copy corrupts base | Fixed upstream | Slice 8 (port fix + tests) |
 | `ID` hex heuristic guesses | Fixed upstream via `IDHex`; heuristic remains | Slice 3 (re-decide) |
 | `regex` injected `$options:"i"` | Fixed upstream | Slice 6 (keep raw) |
-| `Page` asymmetry | Fixed upstream | Slice 2b |
+| `Page` asymmetry | Fixed upstream | Slice 2b (done) |
+| `Sort` appends, so a repeated key builds a duplicate-key sort document | Not previously raised | Slice 2b (`setKey`, done) |
+| `sortDoc` trims before stripping the sign, so `"- name"` sorts by `" name"` | Not previously raised | Slice 2b (done) |
+| Paging with no sort is undefined, and nothing flags it | Not previously raised | Slice 2b (`ErrUnsortedPage`, done) |
 | `Select`/`Omit` mixing unvalidated | Fixed upstream | Slice 2a (done) |
 | Empty field name unvalidated | Fixed upstream | Slice 1 |
 | Sort inconsistent across write terminals | Open (documented only) | Slice 4 (verify + explain why) |
