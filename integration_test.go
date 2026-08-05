@@ -178,6 +178,75 @@ func TestIntegrationOne(t *testing.T) {
 	}
 }
 
+func TestIntegrationIDFindsTheDocument(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+
+	res, err := c.InsertAll(ctx, []User{{Name: "Ada", Age: 36}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid, ok := res.InsertedIDs[0].(bson.ObjectID)
+	if !ok {
+		t.Fatalf("want an ObjectID, got %T", res.InsertedIDs[0])
+	}
+
+	// The hex string is what a URL or a JSON body carries, and it is the whole
+	// point of the method that it needs no conversion here.
+	u, err := c.Query().ID(oid.Hex()).One(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Name != "Ada" {
+		t.Fatalf("got %+v", u)
+	}
+
+	// An id that is well formed but stored nowhere is a normal no-match, not an
+	// error about the id.
+	if _, err := c.Query().ID("507f191e810c19729de860ea").One(ctx); !errors.Is(err, mongo.ErrNoDocuments) {
+		t.Fatalf("want mongo.ErrNoDocuments, got %v", err)
+	}
+}
+
+func TestIntegrationTheUnconvertedHexStringMatchesNothing(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+
+	res, err := c.InsertAll(ctx, []User{{Name: "Ada", Age: 36}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oid := res.InsertedIDs[0].(bson.ObjectID)
+
+	// The premise ID exists for, and only a server can confirm it: matching the
+	// hex string against a stored ObjectID is a legal filter that the server
+	// accepts, runs, and answers with nothing. No error says the types differ.
+	err = c.FindOne(ctx, bson.M{"_id": oid.Hex()}).Err()
+	if !errors.Is(err, mongo.ErrNoDocuments) {
+		t.Fatalf("want mongo.ErrNoDocuments, got %v", err)
+	}
+}
+
+func TestIntegrationAStringIDGoesThroughWhere(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+
+	// The documented alternative for a collection whose _id really is a string.
+	// Inserted through the embedded collection because the test struct's _id is
+	// an ObjectID, and read back without it for the same reason.
+	if _, err := c.InsertOne(ctx, bson.M{"_id": "user-42", "name": "Dee"}); err != nil {
+		t.Fatal(err)
+	}
+
+	u, err := c.Where("_id", "=", "user-42").Omit("_id").One(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.Name != "Dee" {
+		t.Fatalf("got %+v", u)
+	}
+}
+
 func TestIntegrationRangeOnOneFieldMerges(t *testing.T) {
 	ctx := context.Background()
 	c := users(t)

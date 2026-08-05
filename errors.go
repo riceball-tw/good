@@ -28,6 +28,13 @@ var (
 	// this package puts its own conditions under.
 	ErrReservedField = errors.New("reserved field name")
 
+	// ErrBadID means [Query.ID] was given a string that is not a 24-character
+	// hex ObjectID. Such a string is not used as a literal _id: MongoDB compares
+	// types before values, so an id matched against the wrong type gives a legal
+	// filter that runs and returns nothing. A collection whose _id really is a
+	// string wants Where("_id", "=", id).
+	ErrBadID = errors.New("not a 24-character hex ObjectID")
+
 	// ErrMixedProjection means [Query.Select] and [Query.Omit] were combined.
 	// MongoDB rejects a projection that both includes and excludes fields, and
 	// it does so at query time — this catches it where the mistake was made.

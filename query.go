@@ -122,6 +122,38 @@ func (q *Query[T]) Where(field, op string, value any) *Query[T] {
 	return q
 }
 
+// ID matches the document with this _id.
+//
+//	q.ID("507f1f77bcf86cd799439011") // {"_id": ObjectID("507f1f77bcf86cd799439011")}
+//	q.ID(42)                         // {"_id": 42}
+//
+// A string must be a 24-character hex ObjectID, and is converted to one, so an id
+// that arrived from a URL or from JSON needs no conversion at the call site.
+// Matching the string itself against a stored ObjectID would find nothing:
+// MongoDB compares types before values, so that filter is legal, runs, and
+// returns no documents — which reads exactly like an id that does not exist.
+//
+// Any other type is used as given, so integer, UUID and custom key types keep
+// working. That includes a named string type: only a plain string is converted.
+//
+// A string that is not a hex ObjectID is [ErrBadID], reported by [Query.Err] and
+// by every terminal method, rather than a literal match. This package makes no
+// guess about the key type — a collection whose _id really is a string wants
+// Where("_id", "=", id) — because guessing from the shape of the string is how
+// the silent no-match above gets back in.
+//
+// Called twice, the second id joins the first through $and, like any other
+// repeated equality, giving a filter that matches nothing. Two ids is a mistake
+// worth seeing rather than one this package picks a winner for.
+func (q *Query[T]) ID(id any) *Query[T] {
+	v, err := objectID(id)
+	if err != nil {
+		return q.fail(fmt.Errorf("good: ID(%#v): %w", id, err))
+	}
+	merge(q.filter, "_id", v)
+	return q
+}
+
 // Filter returns the filter as built so far. Log it, assert on it in a test, or
 // hand it to a driver call this package does not wrap.
 //

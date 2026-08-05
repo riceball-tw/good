@@ -243,6 +243,39 @@ under concurrent writes.
 
 [skip]: https://www.mongodb.com/docs/manual/reference/method/cursor.skip/
 
+### 11. The id from the URL that never matches anything
+
+```go
+id := r.PathValue("id")                     // string
+coll.FindOne(ctx, bson.M{"_id": id})        // mongo.ErrNoDocuments, always
+```
+
+Every id that reaches a handler is a string, and the `_id` in the collection is an `ObjectID`. MongoDB
+[compares types before values][cmp], so those two are never equal. The filter is legal, the server runs
+it, and the answer is no documents — the same answer as an id that does not exist, which is why this one
+gets debugged in the wrong place: the document is right there in Compass.
+
+Writing the conversion is four lines, in every handler that takes an id, and the shortcut people reach
+for is worse than the bug:
+
+```go
+oid, _ := bson.ObjectIDFromHex(idParam)     // fails → zero ObjectID
+coll.FindOne(ctx, bson.M{"_id": oid})       // legal filter, matches nothing
+```
+
+```go
+u, err := users.Query().ID(idParam).One(ctx)
+
+users.Query().ID(42)         // {"_id": 42} — other key types are used as given
+users.Query().ID("user-42")  // good: ID("user-42"): not a 24-character hex ObjectID; for a string _id use Where("_id", "=", id)
+```
+
+A string must be a hex `ObjectID`, so a malformed id is a build error before the request leaves, not a
+query that quietly matches nothing. `good` does not guess from the shape of the string: a collection
+whose `_id` really is a string uses `Where("_id", "=", id)`, which is explicit and cannot be wrong.
+
+[cmp]: https://www.mongodb.com/docs/manual/reference/bson-type-comparison-order/
+
 ## "Why not just use the driver?"
 
 Goo Driver IS MongoDB Go driver extended with a fluent builder API. You are. That is the point of the design, and it is what separates this from an ORM:
@@ -326,7 +359,7 @@ func main() {
 
 ## The whole API
 
-That heading is literal. This is all of it — two types, nineteen functions and methods, eight sentinel
+That heading is literal. This is all of it — two types, twenty functions and methods, nine sentinel
 errors — and every snippet below has a compiled counterpart in `example_test.go`, so the documentation
 cannot silently drift from the code.
 
@@ -372,6 +405,33 @@ users.Where("address.city", "=", "Taipei")
 Two names are refused: blank or all-spaces (`ErrEmptyField`), and anything starting with `$`
 (`ErrReservedField`) — those belong to the query language, and `$and` in particular is where merged
 conditions go.
+
+### `ID` — one document by its `_id`
+
+```go
+users.Query().ID("507f1f77bcf86cd799439011")
+// {"_id": ObjectID("507f1f77bcf86cd799439011")}
+
+users.Query().ID(42)          // {"_id": 42}
+users.Query().ID(someOID)     // {"_id": ObjectID(...)}
+```
+
+A **string** must be a 24-character hex `ObjectID`, and becomes one — that is the id a URL or a JSON body
+carries. **Any other type** is used as given, so integer, UUID and custom key types keep working. A named
+string type (`type Key string`) counts as another type: only a plain string is converted.
+
+A string that is not a hex `ObjectID` is `ErrBadID`, not a literal match:
+
+```go
+users.Query().ID("user-42").One(ctx)
+// good: ID("user-42"): not a 24-character hex ObjectID; for a string _id use Where("_id", "=", id)
+
+users.Where("_id", "=", "user-42").One(ctx)   // what a string _id wants
+```
+
+`ID` is a builder, not a terminal — it composes with everything else, and calling it twice puts the
+second id in `$and` like any other repeated equality, giving a filter that matches nothing rather than a
+silently chosen winner.
 
 ### `Select` and `Omit` — which fields come back
 
@@ -547,6 +607,7 @@ users.Where("age", "bogus", 1).All(ctx)
 | `good.ErrBadOperator` | `Where` got an operator this package does not know |
 | `good.ErrEmptyField` | a field name was blank or only spaces |
 | `good.ErrReservedField` | a field name began with `$` |
+| `good.ErrBadID` | `ID` got a string that is not a 24-character hex `ObjectID` |
 | `good.ErrMixedProjection` | `Select` and `Omit` were combined on one query |
 | `good.ErrBadPaging` | a negative `Skip` or `Limit`, or a `Page` argument below 1 |
 | `good.ErrUnsortedPage` | `Page` was used on a query with no sort |

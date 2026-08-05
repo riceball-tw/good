@@ -34,6 +34,30 @@ func cond(op string, value any) (any, error) {
 	}
 }
 
+// objectID turns the value handed to Query.ID into the value that goes under
+// "_id". A string must be a 24-character hex ObjectID and becomes one; any other
+// type is used as given, which keeps integer, UUID and custom key types working
+// — including a named string type, which is not a string here.
+//
+// A string that is not a hex ObjectID is refused rather than kept as a literal.
+// Keeping it would make the shape of the string decide the meaning of the query,
+// and a wrong guess is invisible: the filter is legal, so the server runs it and
+// matches nothing.
+//
+// The driver's own error is not passed on. It distinguishes bad length from bad
+// characters, which the caller cannot act on differently.
+func objectID(id any) (any, error) {
+	s, ok := id.(string)
+	if !ok {
+		return id, nil
+	}
+	oid, err := bson.ObjectIDFromHex(s)
+	if err != nil {
+		return nil, fmt.Errorf(`%w; for a string _id use Where("_id", "=", id)`, ErrBadID)
+	}
+	return oid, nil
+}
+
 // merge adds {field: value} to m, keeping whatever is already there.
 //
 // Two conditions on one field share an operator document when they can

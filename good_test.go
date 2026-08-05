@@ -405,6 +405,151 @@ func TestEqualityToADocumentIsNotMergedInto(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// id
+// ---------------------------------------------------------------------------
+
+const hexID = "507f1f77bcf86cd799439011"
+
+// Key stands for the named string types people use for typed ids. Only a plain
+// string is converted, so this passes through.
+type Key string
+
+func TestIDConvertsAHexString(t *testing.T) {
+	oid, err := bson.ObjectIDFromHex(hexID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, q().ID(hexID).Filter(), bson.M{"_id": oid})
+}
+
+func TestIDUsesAnyOtherTypeAsGiven(t *testing.T) {
+	oid, err := bson.ObjectIDFromHex(hexID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		id   any
+		want any
+	}{
+		{"an int key", 42, 42},
+		{"an int64 key", int64(42), int64(42)},
+		{"an ObjectID already converted", oid, oid},
+		{"a named string type", Key("user-42"), Key("user-42")},
+		{"a composite key", bson.M{"tenant": 1, "seq": 7}, bson.M{"tenant": 1, "seq": 7}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			built := q().ID(tt.id)
+			if err := built.Err(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			eq(t, built.Filter(), bson.M{"_id": tt.want})
+		})
+	}
+}
+
+func TestIDRejectsAStringThatIsNotAHexObjectID(t *testing.T) {
+	// Nothing here is kept as a literal _id. A string _id is a real thing to
+	// have, but it goes through Where, so the shape of the string never decides
+	// what the query means.
+	tests := []struct {
+		name string
+		id   string
+	}{
+		{"a plain string key", "user-42"},
+		{"23 characters", hexID[:23]},
+		{"25 characters", hexID + "a"},
+		{"24 non-hex characters", "zzzzzzzzzzzzzzzzzzzzzzzz"},
+		{"empty", ""},
+		{"hex with surrounding space", " " + hexID},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			built := q().ID(tt.id)
+			if !errors.Is(built.Err(), good.ErrBadID) {
+				t.Fatalf("ID(%q): want ErrBadID, got %v", tt.id, built.Err())
+			}
+			// A rejected id must not reach the filter: a query that runs with
+			// the wrong _id is worse than one that refuses to run.
+			eq(t, built.Filter(), bson.M{})
+		})
+	}
+}
+
+func TestIDAcceptsUppercaseHex(t *testing.T) {
+	// The driver decodes either case, and an id is the same id however it was
+	// printed.
+	oid, err := bson.ObjectIDFromHex(hexID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, q().ID(strings.ToUpper(hexID)).Filter(), bson.M{"_id": oid})
+}
+
+func TestBadIDMessageSaysWhatToDoInstead(t *testing.T) {
+	msg := q().ID("user-42").Err().Error()
+
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name repeated: %q", msg)
+	}
+	if !strings.Contains(msg, `"user-42"`) {
+		t.Errorf("message should quote the offending id: %q", msg)
+	}
+	if !strings.Contains(msg, good.ErrBadID.Error()) {
+		t.Errorf("message should carry the sentinel: %q", msg)
+	}
+	// The whole point of refusing: the caller has somewhere to go.
+	if !strings.Contains(msg, `Where("_id", "=", id)`) {
+		t.Errorf("message should name the alternative: %q", msg)
+	}
+}
+
+func TestBadIDReachesTheTerminalMethods(t *testing.T) {
+	if _, err := q().ID("user-42").All(context.Background()); !errors.Is(err, good.ErrBadID) {
+		t.Errorf("All: want ErrBadID, got %v", err)
+	}
+	if _, err := q().ID("user-42").One(context.Background()); !errors.Is(err, good.ErrBadID) {
+		t.Errorf("One: want ErrBadID, got %v", err)
+	}
+}
+
+func TestTwoIDsFallBackToAnd(t *testing.T) {
+	// Two equalities on one field cannot share a document, so merge sends the
+	// second to $and — a filter that matches nothing, which is what asking for
+	// two ids means.
+	other := "507f191e810c19729de860ea"
+	a, err := bson.ObjectIDFromHex(hexID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bson.ObjectIDFromHex(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eq(t, q().ID(hexID).ID(other).Filter(), bson.M{
+		"_id":  a,
+		"$and": []any{bson.M{"_id": b}},
+	})
+}
+
+func TestIDComposesWithTheRestOfTheBuilder(t *testing.T) {
+	oid, err := bson.ObjectIDFromHex(hexID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	built := q().ID(hexID).Where("status", "=", "active").Select("name")
+	if err := built.Err(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	eq(t, built.Filter(), bson.M{"_id": oid, "status": "active"})
+	eq(t, built.Projection(), bson.D{{Key: "name", Value: 1}})
+}
+
+// ---------------------------------------------------------------------------
 // projection
 // ---------------------------------------------------------------------------
 

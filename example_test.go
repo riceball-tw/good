@@ -191,6 +191,37 @@ func ExampleQuery_Where_emptyField() {
 	// true
 }
 
+// ID converts a 24-character hex string to an ObjectID, so the id from a URL or
+// from a JSON body is matched against the right type. Handing the string itself
+// to the driver builds a legal filter that returns no documents.
+func ExampleQuery_ID() {
+	q := good.NewQuery[User]().ID("507f1f77bcf86cd799439011")
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"_id":"507f1f77bcf86cd799439011"}
+}
+
+// ID uses any type other than string as given, so integer, UUID and custom keys
+// keep working.
+func ExampleQuery_ID_literal() {
+	q := good.NewQuery[User]().ID(42)
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"_id":42}
+}
+
+// ID refuses a string that is not a hex ObjectID instead of matching it
+// literally, and says where such an id belongs.
+func ExampleQuery_ID_badID() {
+	q := good.NewQuery[User]().ID("user-42")
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrBadID))
+	// Output:
+	// good: ID("user-42"): not a 24-character hex ObjectID; for a string _id use Where("_id", "=", id)
+	// true
+}
+
 // Filter returns the bson.M built so far — for a log line, a test assertion, or
 // a driver call this package does not wrap.
 //

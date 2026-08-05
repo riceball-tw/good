@@ -106,23 +106,15 @@ ordering and paging** (`Sort`, `SortDoc`, `Skip`, `Limit`, `Page`, `sortKey`, `s
 
 ### Slice 3 — id lookup
 
-Ship: `ID` (24-hex string → `ObjectID`, everything else literal), `IDHex` (strict, errors on
-malformed), `objectID`, `ErrBadID`.
+**Done** — see the decisions log below. Shipped `ID`, `objectID`, `ErrBadID`. No `IDHex`: once `ID`
+is strict on strings, `IDHex` is the same method with a narrower parameter type.
 
-Review — the one open design question worth re-deciding now, before users exist: `ID`'s hex
-heuristic is the package's **only** guess, and it contradicts principle 3. A collection with plain
-string `_id`s that happen to be 24 hex chars silently matches nothing. Three ways out:
-1. Keep `ID` + `IDHex` as sunday-driver does, document the sharp edge loudly. *(status quo)*
-2. Make `ID` literal-only and require `IDHex` for conversion. Principled, one more call for the
-   common web-handler case.
-3. Make the collection carry its key type: `good.Coll[User]` defaults to ObjectID keys,
-   `good.CollKey[User, string]` opts out. Most correct, most machinery.
-
-Pick one in the slice-3 commit message. Do not leave it undecided.
-
-Tests: 24-hex string converts; 23- and 25-char strings pass through; non-hex 24-char string passes
-through; `int` key passes through; `IDHex` errors on all malformed input and is reported by the
-terminal method.
+The open design question was `ID`'s hex heuristic — the package's only guess, contradicting
+principle 3, since a collection with plain string `_id`s that happen to be 24 hex chars silently
+matches nothing. Options weighed were (1) keep the heuristic plus a strict `IDHex` and document the
+sharp edge, (2) make `ID` literal-only and require `IDHex` to convert, (3) put the key type on the
+collection (`good.CollKey[User, string]`). Resolved as a fourth: `ID` strict on strings, literal for
+every other type. Option 3 stays available as a later, additive change.
 
 ### Slice 4 — writes
 
@@ -390,6 +382,20 @@ when the query shapes nothing, so a bare query still sends the driver no options
 slice is forwarded untouched. Four `prepend` calls would have worked too; one options value keeps the
 "caller wins" story in exactly one place per terminal.
 
+**Slice 3, `ID` is strict on strings and there is no `IDHex`.** Upstream `ID` guesses: a 24-character
+hex string becomes an `ObjectID`, anything else is a literal. The guess reintroduces the exact failure
+the method exists to prevent, in the mirror direction — a collection whose `_id` is a plain string,
+holding a key that happens to be 24 hex characters, gets it converted and matches nothing, with no
+error, because MongoDB compares types before values and the filter is legal. So a string now *must* be
+a hex `ObjectID` (`ErrBadID` otherwise) and every other type is literal. Consequences: string-keyed
+collections lose the `ID` shorthand and use `Where("_id", "=", id)`, which the error message names;
+`IDHex` is dropped as a duplicate; there is no length heuristic left, since `bson.ObjectIDFromHex`
+already rejects anything but 24 hex characters, so 23-char, 25-char and non-hex all give one error
+rather than a passthrough. A named string type (`type Key string`) is not a `string` to a type
+assertion and so passes through literally — which is the behaviour typed-id callers want, and is
+tested. Option 3 from the slice plan (`CollKey[T, K]` carrying the key type) is unaffected and can
+still be added later: it would make the string case *statically* impossible rather than deferred.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -397,7 +403,7 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 | Source issue | Status | Handled in |
 |---|---|---|
 | `Clone` shallow copy corrupts base | Fixed upstream | Slice 8 (port fix + tests) |
-| `ID` hex heuristic guesses | Fixed upstream via `IDHex`; heuristic remains | Slice 3 (re-decide) |
+| `ID` hex heuristic guesses | Heuristic removed, not documented around | Slice 3 (`ID` strict, `IDHex` dropped, done) |
 | `regex` injected `$options:"i"` | Fixed upstream | Slice 6 (keep raw) |
 | `Page` asymmetry | Fixed upstream | Slice 2b (done) |
 | `Sort` appends, so a repeated key builds a duplicate-key sort document | Not previously raised | Slice 2b (`setKey`, done) |
