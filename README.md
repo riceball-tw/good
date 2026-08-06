@@ -276,6 +276,83 @@ whose `_id` really is a string uses `Where("_id", "=", id)`, which is explicit a
 
 [cmp]: https://www.mongodb.com/docs/manual/reference/bson-type-comparison-order/
 
+### 12. The partial update that wiped the document
+
+```go
+coll.ReplaceOne(ctx, bson.M{"_id": oid}, User{Name: "Ada"})
+// email, age, created_at: gone, or written as zero values
+```
+
+`UpdateOne` and `ReplaceOne` take the same arguments and mean opposite things. Handing a half-filled
+struct to the wrong one is legal, runs, reports one modified document, and eats every field the struct
+did not carry. The driver will catch a *missing* `$set` — an update document whose first key has no `$`
+is rejected — but it cannot catch a replacement you meant as a partial change.
+
+```go
+users.Query().ID(id).UpdateOne(ctx, good.Set(bson.M{"name": "Ada"}))  // touches name
+users.Query().ID(id).Replace(ctx, u)                                  // replaces the document
+```
+
+Two names, no shared spelling, and `Replace`'s doc comment says what it drops.
+
+### 13. `$set` built from a request, `{}` at runtime
+
+The PATCH handler everybody writes:
+
+```go
+set := bson.M{}
+if req.Name  != nil { set["name"]  = *req.Name }
+if req.Email != nil { set["email"] = *req.Email }
+coll.UpdateOne(ctx, bson.M{"_id": oid}, bson.M{"$set": set})
+```
+
+Every field nil and the update is `{"$set": {}}`. Verified against mongo:8: the server takes it,
+matches the document, modifies nothing, and returns **no error** — so the handler answers "saved"
+having saved nothing.
+
+The array version is worse, because it corrupts rather than does nothing:
+
+```go
+bson.M{"$push": bson.M{"tags": []string{"a", "b"}}}                       // ONE element: ["a","b"]
+bson.M{"$push": bson.M{"tags": bson.M{"$each": []string{"a", "b"}}}}      // two elements
+```
+
+Both legal, both silent, four levels of braces apart.
+
+```go
+u := good.Set(fields)              // fields empty → good: Set: update has nothing to write
+good.Push("tags", "a", "b")        // two elements
+good.Push("tags", "a").Push("tags", "b")  // still two: pushes add up, they do not overwrite
+```
+
+An update that would write nothing is refused where the mistake was made, and `$each` is not something
+you have to remember. `$unset`'s ignored placeholder value and `$pop`'s backwards `-1` are gone the
+same way: `Unset("nickname")`, `PopFirst("queue")`.
+
+### 14. The `Limit(10)` your delete ignored
+
+```go
+coll.DeleteMany(ctx, bson.M{"status": "stale"})   // there is no limit to set
+```
+
+No write command takes a skip or a limit, and no sort except on `updateOne` and `replaceOne`. A query
+builder that carries those options into a write has to either honour them or drop them, and dropping
+them quietly is how "delete ten" deletes a million:
+
+```go
+users.Where("status", "=", "stale").Limit(10).Delete(ctx)
+// good: Delete: skip and limit do not apply to a write
+
+users.Where("status", "=", "stale").Sort("-age").DeleteOne(ctx)
+// good: DeleteOne: DeleteOne takes no sort   (it would have deleted an arbitrary one)
+
+users.Query().Delete(ctx)
+// good: Delete: write with no filter would match every document
+```
+
+Three refusals, all at build time, none of them a capability lost: emptying a collection is
+`users.DeleteMany(ctx, bson.M{})` on the embedded driver collection, where you have to mean it.
+
 ## "Why not just use the driver?"
 
 Goo Driver IS MongoDB Go driver extended with a fluent builder API. You are. That is the point of the design, and it is what separates this from an ORM:
@@ -539,6 +616,56 @@ users.Query().Sort("-age").All(ctx,
     options.Find().SetSort(bson.D{{Key: "name", Value: 1}}))   // sorted by name
 ```
 
+### Writing
+
+```go
+u := good.Set(bson.M{"status": "active"}).Inc("version", 1).CurrentDate("updated_at")
+
+res, err := users.Where("status", "=", "trial").Update(ctx, u)     // every match
+res, err := users.Query().ID(id).UpdateOne(ctx, u)                 // one match
+res, err := users.Where("day", "=", d).Upsert(ctx, u)              // update or insert
+res, err := users.Query().ID(id).Replace(ctx, doc)                 // whole document
+res, err := users.Where("age", "<", 0).Delete(ctx)                 // every match
+res, err := users.Where("age", "<", 0).DeleteOne(ctx)              // one match
+```
+
+`res.MatchedCount` is the count that answers "was it there". An update that sets a field to the value
+already stored matches a document and modifies none, so reading `ModifiedCount` as "found" is a 404
+waiting to happen.
+
+The update is an `any`, so nothing here has to know about the operator you need:
+
+```go
+users.Query().ID(id).UpdateOne(ctx, bson.M{"$set": bson.M{"name": "Ada"}})   // hand-written
+users.Query().ID(id).UpdateOne(ctx, mongo.Pipeline{...})                     // or a pipeline
+```
+
+**The `Update` builder.** The zero value is ready to use, and every method returns it, so calls chain:
+
+| Method | Operator |
+|---|---|
+| `Set`, `SetOnInsert`, `Unset` | `$set`, `$setOnInsert`, `$unset` |
+| `Inc`, `Mul`, `Min`, `Max` | `$inc`, `$mul`, `$min`, `$max` |
+| `Rename`, `CurrentDate` | `$rename`, `$currentDate` |
+| `Push`, `AddToSet` | `$push`, `$addToSet` (`$each` when there is more than one value) |
+| `Pull`, `PullAll`, `PopFirst`, `PopLast` | `$pull`, `$pullAll`, `$pop: -1`, `$pop: 1` |
+| `Op` | anything else — `u.Op("$bit", bson.M{"flags": bson.M{"or": 4}})` |
+
+`Doc()` is the `bson.M` it built, and `Err()` the first thing wrong with it — both the same contract as
+`Filter()` and `Err()` on a query. Repeated calls merge: two `Set`s share one `$set`, and two `Push`es
+on one field push both values, because MongoDB allows one entry per field per operator and overwriting
+would drop values silently. Setting one field twice keeps the later value, as an assignment does.
+
+**What a write refuses.** Skip, limit and page are `ErrPagedWrite`; an empty filter is
+`ErrUnfilteredWrite`; a sort on `DeleteOne` is `ErrSortedDelete`. A sort on `UpdateOne` and `Replace`
+is honoured (MongoDB 8.0 and up), and on `Update` and `Delete` it is ignored, because order means
+nothing when every match is written.
+
+**Upsert.** The inserted document is built from the update and from the filter's **equality**
+conditions only, which is MongoDB's rule and not this package's: after
+`Where("age", ">", 18).Upsert(...)` the inserted document has no `age` at all. `SetOnInsert` is how a
+`created_at` survives an upsert that turns out to be an update.
+
 ### `InsertAll` — a typed slice
 
 ```go
@@ -590,7 +717,8 @@ Same contract: ordered as written, `nil` until `Sort` is called, the query's own
 
 ### `NewQuery` — a query with no collection
 
-For unit tests, as in bug #6 above. Terminal methods return `ErrNoCollection`.
+For unit tests, as in bug #6 above. Terminal methods return `ErrNoCollection` — a write terminal only
+after saying what is wrong with the query itself, so `NewQuery` covers a write path too.
 
 ### Errors
 
@@ -611,6 +739,11 @@ users.Where("age", "bogus", 1).All(ctx)
 | `good.ErrMixedProjection` | `Select` and `Omit` were combined on one query |
 | `good.ErrBadPaging` | a negative `Skip` or `Limit`, or a `Page` argument below 1 |
 | `good.ErrUnsortedPage` | `Page` was used on a query with no sort |
+| `good.ErrEmptyUpdate` | an `Update` would write nothing, or an operator got no fields |
+| `good.ErrBadUpdateOp` | `Op` got an operator name that does not begin with `$` |
+| `good.ErrUnfilteredWrite` | a write terminal was reached with an empty filter |
+| `good.ErrPagedWrite` | a write terminal was reached with a skip, a limit or a page |
+| `good.ErrSortedDelete` | `DeleteOne` was reached on a sorted query |
 | `good.ErrNoCollection` | a query from `NewQuery` reached a terminal method |
 | `good.ErrNilCursor` | `Decode` was handed a nil cursor and no error |
 
@@ -626,10 +759,9 @@ Deliberately, and worth knowing before you adopt it:
 - **No cursor-paging API.** No `After()`, no opaque page token, no `{items, total, pages}` result type.
   Cursor paging is `Where("_id", ">", lastID).Sort("_id").Limit(n)` — the manual's own recipe, already
   expressible — and a total count is a second query this package will not hide from you.
-- **No update, delete, count or aggregate builders.** Use the embedded driver with your built filter —
-  `users.UpdateMany(ctx, q.Filter(), update)`, `users.CountDocuments(ctx, q.Filter())`,
-  `users.Aggregate(ctx, pipeline)`. The filter builder is the part worth having; the rest is already
-  one call.
+- **No count or aggregate builders.** Use the embedded driver with your built filter —
+  `users.CountDocuments(ctx, q.Filter())`, `users.Aggregate(ctx, pipeline)`. Updates and deletes do have
+  builders, because an update document is where the silent mistakes live; a count is already one call.
 - **No `$or`, `$not`, `$elemMatch`, `$regex`.** Write them as `bson.M` and pass them to a driver call,
   or mix: `users.Find(ctx, bson.M{"$or": ...})` then `good.Decode`.
 - **No indexes, transactions or change streams.** Already on the embedded collection, unchanged.
@@ -647,8 +779,12 @@ use it.
   options builders. So a `*Query` is one request's, not a reusable base: build it from the collection
   each time, and do not share one across goroutines. A `Collection` holds no per-query state and is
   safe to share.
+- **An `Update` is mutable too**, and belongs to one write for the same reason. Its zero value works,
+  so `var u good.Update` then `u.Set(...)` needs no constructor.
 - **Nothing is added behind your back.** No soft deletes, no default scopes, no automatic timestamps,
   no operator guessed from a typo.
+- **A write says no rather than ignoring you.** An option a write command cannot carry is an error, not
+  a silent drop, and an empty filter is an error rather than the whole collection.
 - **Caller options win.** Driver options passed to a terminal method are applied last.
 - **The driver is never hidden.** Collection embedded, filter readable, escape hatch one method away.
 

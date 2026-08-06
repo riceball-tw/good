@@ -118,30 +118,22 @@ every other type. Option 3 stays available as a later, additive change.
 
 ### Slice 4 — writes
 
-Ship: `Update` type with `Op`, `Set`, `SetOnInsert`, `Unset`, `Inc`, `Mul`, `Min`, `Max`, `Rename`,
-`CurrentDate`, `Push`, `AddToSet`, `Pull`, `PullAll`, `PopFirst`, `PopLast`, `each`; terminals
-`Update`, `UpdateOne`, `Upsert`, `Replace`, `Delete`, `DeleteOne`.
+**Done** — see the decisions log below. Shipped the `Update` builder (`Set`, `SetOnInsert`, `Unset`,
+`Inc`, `Mul`, `Min`, `Max`, `Rename`, `CurrentDate`, `Push`, `AddToSet`, `Pull`, `PullAll`, `PopFirst`,
+`PopLast`, `Op`, `Err`, `Doc`, package-level `Set`/`SetOnInsert`/`Unset`/`Inc`/`Push`) and the write
+terminals `Update`, `UpdateOne`, `Upsert`, `Replace`, `Delete`, `DeleteOne`, with `ErrEmptyUpdate`,
+`ErrBadUpdateOp`, `ErrUnfilteredWrite`, `ErrPagedWrite`, `ErrSortedDelete`.
 
-Review:
-- `Update` is `bson.M` under the hood so callers can write `u["$bit"] = …`. Confirm the doc says so.
-- `Op` on a nil `Update` returns a new map — but the receiver copy means `var u good.Update; u.Set(…)`
-  discards the assignment unless the return value is used. Either make `Op` panic-free and clearly
-  documented as return-value-only, or make `Update` a struct with a pointer receiver. **Decide.**
-  Current package-level constructors (`Set`, `Inc`, `Push`, …) already dodge this; the exported
-  method on a nil map is the trap.
-- `each` collapses a single value: `Push("tags","a")` → `{"tags":"a"}`, two values → `$each`. Correct,
-  but note `Push("tags", []string{"a","b"})` pushes one array element. Document.
-- **Carry-over issue (sunday-driver REVIEW #6):** sort is passed on `UpdateOne` and `Replace`, but
-  not on `Update` (many) or `DeleteOne`. MongoDB has no sort on `updateMany`; `deleteOne` has none
-  either. Sunday-driver's doc comments already say this. Verify against the v2 driver's
-  `options.DeleteOneOptions` at port time and make the doc comment state the reason, not just the
-  fact.
+The three open questions in the plan resolved as: `Update` becomes a struct with pointer receivers
+rather than a `bson.M`, so the nil-receiver trap cannot exist and the type has somewhere to keep a
+deferred error; `each`'s single-value collapse stays, documented, and repeated calls accumulate instead
+of overwriting; and the sort asymmetry was measured against the v2.8.0 option structs rather than
+inherited from the doc comments.
 
-Tests: each builder op → expected doc; two `Set` calls merge into one `$set`; raw operator
-assignment survives; `Upsert` sets upsert true and caller options still win.
-
-Integration: `UpdateOne` then read back; `Upsert` inserts when nothing matches; `Delete` count;
-`Replace` drops absent fields.
+What the plan did not anticipate, and what the slice mostly turned out to be about: a `Query` reaches
+both read and write terminals, so slice 2b's shaping options arrive at a write with nowhere to go. An
+ignored `Limit` on a `Delete` removes every match; an ignored `Sort` on a `DeleteOne` removes an
+arbitrary document. Both are now errors, along with the empty filter.
 
 ### Slice 5 — count and exists
 
@@ -396,6 +388,76 @@ assertion and so passes through literally — which is the behaviour typed-id ca
 tested. Option 3 from the slice plan (`CollKey[T, K]` carrying the key type) is unaffected and can
 still be added later: it would make the string case *statically* impossible rather than deferred.
 
+**Slice 4, `Update` is a struct with pointer receivers, not `type Update bson.M`.** Upstream's `Op`
+re-points its own receiver copy when the map is nil, so `var u sunday.Update; u.Set(...)` discards the
+call — mutate-in-place everywhere except from the zero value, which is the one place a caller cannot
+tell. A struct with a pointer receiver makes the zero value work, and buys the thing a map cannot have:
+somewhere to keep a deferred error, so `Set`/`Inc`/`Unset` can refuse a blank or `$`-prefixed field name
+the way `Where`, `Select` and `Sort` already do. `Doc()` and `Err()` then match `Filter()`/`Projection()`
+/`SortDoc()` and `Query.Err()`. The cost is that an `Update` is no longer itself a `bson.M`: `u["$bit"]
+= …` becomes `u.Op("$bit", …)`, and a raw driver call takes `u.Doc()`. No capability goes with it, since
+every write terminal takes an `any` — a hand-written `bson.M` or an aggregation pipeline is the escape
+hatch, and it is passed through unchecked.
+
+**Slice 4, package-level constructors for five operators only.** `Set`, `SetOnInsert`, `Unset`, `Inc`
+and `Push` — the ones an update realistically starts with, the same five upstream chose. The other
+eleven are reachable on the zero value (`var u good.Update; u.Mul(…)`), so nothing is unreachable, and
+sixteen one-line duplicates would double the exported surface of the file for no new capability.
+
+**Slice 4, `ErrEmptyUpdate` is a new refusal, not an earlier one.** The plan assumed the server rejects
+an empty operator document. Measured against mongo:8 it does not: `{"$set": {}}` matches the document,
+modifies nothing and returns no error, so the PATCH handler whose field map came out empty answers
+"saved" having written nothing. That makes the build-time refusal worth more than a duplicated server
+error, and it is the reason `Set(bson.M{})`, `Unset()`, `Push("tags")` and an `Update` with no operators
+at all are all one sentinel. Two neighbouring claims did check out, and are quoted in the integration
+test: `{"$set": {"$x": 1}}` gives *The dollar ($) prefixed field '$x' in '$x' is not allowed in the
+context of an update's replacement document* and `{"$set": {"": 1}}` gives *An empty update path is not
+valid*, which is why `ErrReservedField` and `ErrEmptyField` reach into an update document too.
+
+**Slice 4, array operators accumulate across calls.** `Push("tags","a").Push("tags","b")` pushes both.
+MongoDB allows one entry per field per operator, so upstream's `maps.Copy` overwrites the earlier call
+and drops values with no error — the same silent-loss shape slice 2a fixed for a repeated projection
+field, and the reason `$each` exists. It applies to `Push`, `AddToSet` and `PullAll`, the three that
+take a value list; `Set` and `Pull` keep last-wins, since a later assignment or a later condition is
+what the caller meant. An `$each` written through `Op` is appended to rather than replaced, so a
+`$position` or `$slice` sitting beside it survives.
+
+**Slice 4, a write refuses a skip or a limit** (`ErrPagedWrite`), where slice 2b chose to document
+`One`'s inert `Limit` instead of erroring. The asymmetry is deliberate and rests on the consequence: an
+ignored limit on `One` costs nothing, because one document comes back either way, while an ignored limit
+on `Delete` removes every match. `Page` is caught by the same check, and still needs its sort first,
+since `ErrUnsortedPage` comes from `Err()`.
+
+**Slice 4, the sort asymmetry, measured.** In driver v2.8.0 `UpdateOneOptions` and `ReplaceOptions` have
+a `Sort` field; `UpdateManyOptions`, `DeleteOneOptions` and `DeleteManyOptions` do not. So `UpdateOne`
+and `Replace` pass the sort on (honoured from MongoDB 8.0), `Update` and `Delete` ignore it and say why
+in the doc comment — order means nothing when every match is written — and `DeleteOne` **refuses** a
+sorted query (`ErrSortedDelete`), because there the ignored sort changes which document is destroyed.
+Its message names `coll.FindOneAndDelete`, the driver's own; slice 10 should point it at
+`Query.FindOneAndDelete` once that exists.
+
+**Slice 4, every write terminal refuses an empty filter** (`ErrUnfilteredWrite`). `users.Query().Delete(ctx)`
+is the shortest thing that can be written and it empties the collection; the raw driver at least demands
+`DeleteMany` *and* a `bson.M{}`. The one-document terminals are refused too — an unfiltered `DeleteOne`
+or `Replace` writes an arbitrary document, which is never a request — so the rule is one sentence with
+no exceptions. The escape hatch is the embedded collection, and an integration test walks it to show the
+capability is intact.
+
+**Slice 4, a write's own refusals outrank the missing collection.** `checkWrite` reports build errors
+first (unchanged), then the empty filter, the skip or limit, the sort it cannot honour and the update's
+own error, and only then `ErrNoCollection`. The rule is "what the caller can fix in the chain comes
+first", the same one that puts a build error ahead of a missing collection on a read — and the
+consequence is that `NewQuery` is enough to unit test a write path and to write a runnable doc example
+for each refusal, exactly as `Filter()` and `Projection()` did for reads.
+
+**Slice 4, `checkProjField` became `checkField`.** One helper now enforces "no blank and no
+`$`-prefixed field name" for `Select`, `Omit` and every `Update` builder. `Where` keeps its own copy
+because its message carries the operator too.
+
+**Slice 4, `FindOneAndUpdate` and `FindOneAndDelete` stay in slice 10.** They are the sorted
+single-document writes, so slice 4's `DeleteOne` refusal points at the driver's version in the meantime.
+Pulling them forward would have made slice 4 the whole write surface in one commit.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -411,11 +473,15 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 | Paging with no sort is undefined, and nothing flags it | Not previously raised | Slice 2b (`ErrUnsortedPage`, done) |
 | `Select`/`Omit` mixing unvalidated | Fixed upstream | Slice 2a (done) |
 | Empty field name unvalidated | Fixed upstream | Slice 1 |
-| Sort inconsistent across write terminals | Open (documented only) | Slice 4 (verify + explain why) |
+| Sort inconsistent across write terminals | Verified against v2.8.0: `UpdateOne`/`Replace` carry it, `Update`/`Delete` ignore it, `DeleteOne` refuses it | Slice 4 (done) |
 | `Exists` vs `Count` paging semantics | Open (documented only) | Slice 5 (decide) |
 | README LOC claim stale | Open | Slice 12 |
 | `go` directive too high for a library | Open | Step 0.2 |
-| `Update.Op` on a nil map receiver | Not previously raised | Slice 4 (decide) |
+| `Update.Op` on a nil map receiver | Fixed: `Update` is a struct with pointer receivers | Slice 4 (done) |
+| `Push` twice on one field silently drops the earlier values | Not previously raised | Slice 4 (array operators accumulate, done) |
+| Skip, limit and sort are inert on a write, so an ignored `Limit(10)` deletes every match | Not previously raised | Slice 4 (`ErrPagedWrite`, `ErrSortedDelete`, done) |
+| An empty filter reaching a write empties the collection | Not previously raised | Slice 4 (`ErrUnfilteredWrite`, done) |
+| The server accepts `{"$set": {}}` and reports a successful no-op | Not previously raised; contradicts what slice 4 was planned around | Slice 4 (`ErrEmptyUpdate`, done) |
 | Doubled `sunday: ` prefix in wrapped errors | Not previously raised | Fixed in slice 1 |
 | `andList` drops branches when `$and` is a `bson.A` | Not previously raised | Slice 7 (`Raw` makes it reachable) |
 | `bson.M`'s own rendering has non-deterministic key order | Not previously raised | Slice 12 (`String()` must sort keys to be assertable) |
