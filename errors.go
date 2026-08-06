@@ -70,6 +70,25 @@ var (
 	// package has no method for is the reason Op exists.
 	ErrBadUpdateOp = errors.New(`update operator must begin with "$"`)
 
+	// ErrUnfilteredWrite means a write terminal was reached on a query with an
+	// empty filter, which matches every document in the collection. Writing to
+	// every document is a real request, but it is not one worth being one word
+	// away from a typo: ask the embedded driver collection for it, as in
+	// coll.DeleteMany(ctx, bson.M{}).
+	ErrUnfilteredWrite = errors.New("write with no filter would match every document")
+
+	// ErrPagedWrite means a write terminal was reached on a query carrying a
+	// [Query.Skip], a [Query.Limit] or a [Query.Page]. No write command takes
+	// either, so the server would write every match — silently ignoring a limit
+	// on a delete is how a request for ten documents removes a million.
+	ErrPagedWrite = errors.New("skip and limit do not apply to a write")
+
+	// ErrSortedDelete means [Query.DeleteOne] was reached on a sorted query.
+	// The delete command takes no sort, so the server would remove an arbitrary
+	// match rather than the first in the order asked for — the wrong document,
+	// with no error.
+	ErrSortedDelete = errors.New("DeleteOne takes no sort")
+
 	// ErrNoCollection means a query built by [NewQuery] reached a terminal
 	// method. Such a query can be built and inspected, but not run.
 	ErrNoCollection = errors.New("query has no collection")

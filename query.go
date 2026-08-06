@@ -44,6 +44,10 @@ type Query[T any] struct {
 // NewQuery builds a query with no collection attached. Chaining,
 // [Query.Filter] and [Query.Projection] work as usual, so a query can be unit
 // tested without a server; terminal methods return [ErrNoCollection].
+//
+// A write terminal reports what is wrong with the query itself first — an empty
+// filter, a skip or a limit it cannot honour — and the missing collection only
+// when there is nothing else to say, so a write can be tested here too.
 func NewQuery[T any]() *Query[T] {
 	return &Query[T]{filter: bson.M{}}
 }
@@ -433,6 +437,208 @@ func (q *Query[T]) findOneOpts() *options.FindOneOptionsBuilder {
 // shapes reports whether anything was set that shapes the result.
 func (q *Query[T]) shapes() bool {
 	return len(q.sort) > 0 || len(q.proj) > 0 || q.skip > 0 || q.limit > 0
+}
+
+// ---------------------------------------------------------------------------
+// writing
+// ---------------------------------------------------------------------------
+
+// What a write terminal does with the query's sort. The server takes one on
+// updateOne and on findAndModify, and nowhere else.
+type sortRule int
+
+const (
+	sortSent    sortRule = iota // passed to the server, which orders by it
+	sortMoot                    // every match is written, so order means nothing
+	sortRefused                 // one document is written and the server takes no sort
+)
+
+// checkWrite reports why this query cannot be used for a write, and unwraps the
+// update it was given — nil for the terminals that take none.
+//
+// Beyond the build errors every terminal reports, it refuses the read options
+// that a write command has nowhere to put. Ignoring those quietly is how a
+// request to change ten documents changes a million, or how a sorted DeleteOne
+// removes a document nobody chose.
+//
+// Everything the caller can fix in the chain is reported before the missing
+// collection, which is last: a query from [NewQuery] is then enough to test a
+// write path, exactly as it is for a read.
+func (q *Query[T]) checkWrite(call string, sort sortRule, update any) (any, error) {
+	if err := q.Err(); err != nil {
+		return nil, err
+	}
+	if len(q.filter) == 0 {
+		return nil, fmt.Errorf("good: %s: %w", call, ErrUnfilteredWrite)
+	}
+	if q.skip > 0 || q.limit > 0 {
+		return nil, fmt.Errorf("good: %s: %w", call, ErrPagedWrite)
+	}
+	if sort == sortRefused && len(q.sort) > 0 {
+		return nil, fmt.Errorf("good: %s: %w", call, ErrSortedDelete)
+	}
+	doc, err := updateDoc(call, update)
+	if err != nil {
+		return nil, err
+	}
+	if q.coll == nil {
+		return nil, fmt.Errorf("good: %w", ErrNoCollection)
+	}
+	return doc, nil
+}
+
+// Update applies an update to every match, and reports how many documents it
+// matched and how many it changed.
+//
+//	res, err := users.Where("status", "=", "trial").
+//		Update(ctx, good.Set(bson.M{"status": "expired"}))
+//
+// The update goes to the driver as given, so it can be an [Update], a bson.M
+// such as bson.M{"$set": bson.M{...}}, or an aggregation pipeline.
+//
+// MatchedCount is the count that says whether anything was found: an update
+// setting a field to the value it already holds matches a document and modifies
+// none, so a ModifiedCount of zero does not mean "nothing matched".
+//
+// The query's sort is ignored, because order means nothing when every match is
+// written — the driver's UpdateManyOptions has no sort to set. A [Query.Skip],
+// [Query.Limit] or [Query.Page] is [ErrPagedWrite] rather than ignored, and an
+// empty filter is [ErrUnfilteredWrite]. A projection has no effect either way,
+// since what comes back is counts rather than documents.
+func (q *Query[T]) Update(
+	ctx context.Context,
+	update any,
+	opts ...options.Lister[options.UpdateManyOptions],
+) (*mongo.UpdateResult, error) {
+	doc, err := q.checkWrite("Update", sortMoot, update)
+	if err != nil {
+		return nil, err
+	}
+	return q.coll.UpdateMany(ctx, q.filter, doc, opts...)
+}
+
+// UpdateOne applies an update to one match, the first in the query's sort.
+//
+//	res, err := users.ID(id).UpdateOne(ctx, good.Set(bson.M{"name": "Ada"}))
+//
+// The sort is sent to the server, which honours it from MongoDB 8.0 on. Which
+// document an unsorted UpdateOne picks is up to the server, so sort when it
+// matters.
+//
+// The same refusals as [Query.Update]: [ErrPagedWrite] for a skip or a limit,
+// [ErrUnfilteredWrite] for an empty filter.
+func (q *Query[T]) UpdateOne(
+	ctx context.Context,
+	update any,
+	opts ...options.Lister[options.UpdateOneOptions],
+) (*mongo.UpdateResult, error) {
+	return q.updateOne(ctx, "UpdateOne", update, opts)
+}
+
+// Upsert applies an update to one match, or inserts when nothing matches. It is
+// [Query.UpdateOne] with the driver's upsert option set, and res.UpsertedID says
+// which of the two happened.
+//
+//	res, err := counters.Where("day", "=", today).
+//		Upsert(ctx, good.Inc("hits", 1).SetOnInsert(bson.M{"day": today}))
+//
+// The inserted document is built from the update and from the filter's equality
+// conditions only — a range condition contributes nothing, so
+// Where("age", ">", 18).Upsert(...) can insert a document with no age at all,
+// one the filter that created it does not match. [Update.SetOnInsert] is how a
+// field gets a value on the insert without being overwritten on every update.
+func (q *Query[T]) Upsert(
+	ctx context.Context,
+	update any,
+	opts ...options.Lister[options.UpdateOneOptions],
+) (*mongo.UpdateResult, error) {
+	return q.updateOne(ctx, "Upsert", update,
+		prepend(options.UpdateOne().SetUpsert(true), opts))
+}
+
+// updateOne is the body UpdateOne and Upsert share, so each names itself in its
+// errors.
+func (q *Query[T]) updateOne(
+	ctx context.Context,
+	call string,
+	update any,
+	opts []options.Lister[options.UpdateOneOptions],
+) (*mongo.UpdateResult, error) {
+	doc, err := q.checkWrite(call, sortSent, update)
+	if err != nil {
+		return nil, err
+	}
+	o := options.UpdateOne()
+	if len(q.sort) > 0 {
+		o.SetSort(q.sort)
+	}
+	return q.coll.UpdateOne(ctx, q.filter, doc, prepend(o, opts)...)
+}
+
+// Replace overwrites one match with doc, the first in the query's sort.
+//
+// Every field the new document does not carry is lost — that is what replacement
+// means, and with a typed T it means the zero value of every field left unset is
+// written. [Query.UpdateOne] with [Set] is what a partial change wants; this is
+// for the read-modify-write of a whole document.
+//
+// The same refusals as [Query.Update]: [ErrPagedWrite] for a skip or a limit,
+// [ErrUnfilteredWrite] for an empty filter.
+func (q *Query[T]) Replace(
+	ctx context.Context,
+	doc T,
+	opts ...options.Lister[options.ReplaceOptions],
+) (*mongo.UpdateResult, error) {
+	if _, err := q.checkWrite("Replace", sortSent, nil); err != nil {
+		return nil, err
+	}
+	o := options.Replace()
+	if len(q.sort) > 0 {
+		o.SetSort(q.sort)
+	}
+	return q.coll.ReplaceOne(ctx, q.filter, doc, prepend(o, opts)...)
+}
+
+// Delete removes every match and reports how many.
+//
+//	res, err := sessions.Where("expires_at", "<", now).Delete(ctx)
+//
+// The query's sort is ignored, as in [Query.Update]: order means nothing when
+// every match is removed. A [Query.Skip], [Query.Limit] or [Query.Page] is
+// [ErrPagedWrite] — the delete command takes no limit, so a limit that was
+// quietly dropped here would remove every match instead of the few asked for.
+//
+// An empty filter is [ErrUnfilteredWrite]. Emptying a collection is a real
+// request, but not one worth being one forgotten Where away: ask the embedded
+// driver collection, with coll.DeleteMany(ctx, bson.M{}).
+func (q *Query[T]) Delete(
+	ctx context.Context,
+	opts ...options.Lister[options.DeleteManyOptions],
+) (*mongo.DeleteResult, error) {
+	if _, err := q.checkWrite("Delete", sortMoot, nil); err != nil {
+		return nil, err
+	}
+	return q.coll.DeleteMany(ctx, q.filter, opts...)
+}
+
+// DeleteOne removes one match, whichever the server picks.
+//
+// A sorted query is [ErrSortedDelete] rather than a sort that goes nowhere: the
+// driver's DeleteOneOptions has no sort field, because the delete command takes
+// none, so Sort("-created_at").DeleteOne(ctx) would remove an arbitrary document
+// while reading as though it removed the newest. Deleting the first document in
+// an order is what coll.FindOneAndDelete is for.
+//
+// The same refusals as [Query.Delete] otherwise: [ErrPagedWrite] for a skip or a
+// limit, [ErrUnfilteredWrite] for an empty filter.
+func (q *Query[T]) DeleteOne(
+	ctx context.Context,
+	opts ...options.Lister[options.DeleteOneOptions],
+) (*mongo.DeleteResult, error) {
+	if _, err := q.checkWrite("DeleteOne", sortRefused, nil); err != nil {
+		return nil, err
+	}
+	return q.coll.DeleteOne(ctx, q.filter, opts...)
 }
 
 // prepend puts this query's own options before the caller's, so a caller

@@ -25,6 +25,10 @@
 //   - Nothing is added to your filter behind your back: no soft deletes, no
 //     default scopes, no automatic timestamps, and no operator guessed from a
 //     typo.
+//   - A write says no rather than ignoring you. An option no write command can
+//     carry — a skip, a limit, a sort on a delete — is an error rather than a
+//     silent drop, and an empty filter is an error rather than the whole
+//     collection.
 package good
 
 import (

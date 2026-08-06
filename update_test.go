@@ -1,11 +1,13 @@
 package good_test
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/riceball-tw/good"
 )
@@ -317,3 +319,194 @@ func TestUpdateDocIsTheUpdatesOwnMap(t *testing.T) {
 		"$bit": bson.M{"flags": bson.M{"or": 4}},
 	})
 }
+
+// ---------------------------------------------------------------------------
+// write terminals
+// ---------------------------------------------------------------------------
+
+// writes runs every write terminal on a query built by fn, so a rule that holds
+// for all of them is asserted for all of them.
+func writes(t *testing.T, fn func() *good.Query[User]) map[string]error {
+	t.Helper()
+	ctx := context.Background()
+	u := good.Set(bson.M{"name": "Ada"})
+
+	out := map[string]error{}
+	_, out["Update"] = fn().Update(ctx, u)
+	_, out["UpdateOne"] = fn().UpdateOne(ctx, u)
+	_, out["Upsert"] = fn().Upsert(ctx, u)
+	_, out["Replace"] = fn().Replace(ctx, User{Name: "Ada"})
+	_, out["Delete"] = fn().Delete(ctx)
+	_, out["DeleteOne"] = fn().DeleteOne(ctx)
+	return out
+}
+
+func wantAll(t *testing.T, errs map[string]error, want error) {
+	t.Helper()
+	for call, err := range errs {
+		if !errors.Is(err, want) {
+			t.Errorf("%s: want %v, got %v", call, want, err)
+		}
+	}
+}
+
+func TestWriteTerminalWithoutCollection(t *testing.T) {
+	// Reported last, once there is nothing wrong with the query itself.
+	wantAll(t, writes(t, func() *good.Query[User] { return q().Where("name", "=", "Ada") }),
+		good.ErrNoCollection)
+}
+
+func TestWriteRefusalsOutrankTheMissingCollection(t *testing.T) {
+	// The order is "what the caller can fix in the chain, first" — the same
+	// reason a build error outranks the missing collection on a read. It is also
+	// what makes NewQuery enough to test a write path.
+	wantAll(t, writes(t, q), good.ErrUnfilteredWrite)
+	wantAll(t, writes(t, func() *good.Query[User] {
+		return q().Where("name", "=", "Ada").Limit(10)
+	}), good.ErrPagedWrite)
+}
+
+func TestWriteTerminalReportsTheBuildError(t *testing.T) {
+	// A build error outranks every write refusal: this query has an empty filter
+	// too, and the operator typo is the cause of it.
+	wantAll(t, writes(t, func() *good.Query[User] {
+		return q().Where("age", "bogus", 1)
+	}), good.ErrBadOperator)
+}
+
+func TestWriteRefusesAnEmptyFilter(t *testing.T) {
+	// Writing to every document in the collection is a real request, but not one
+	// worth being a forgotten Where away.
+	wantAll(t, writes(t, q), good.ErrUnfilteredWrite)
+}
+
+func TestWriteRefusesSkipAndLimit(t *testing.T) {
+	// No write command takes either, so honouring the query as written is
+	// impossible; ignoring a limit on a Delete is how ten documents become all
+	// of them.
+	for _, tt := range []struct {
+		name  string
+		shape func(*good.Query[User]) *good.Query[User]
+	}{
+		{"Limit", func(q *good.Query[User]) *good.Query[User] { return q.Limit(10) }},
+		{"Skip", func(q *good.Query[User]) *good.Query[User] { return q.Skip(10) }},
+		{"Page", func(q *good.Query[User]) *good.Query[User] {
+			return q.Sort("name").Page(2, 20)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wantAll(t, writes(t, func() *good.Query[User] {
+				return tt.shape(q().Where("name", "=", "Ada"))
+			}), good.ErrPagedWrite)
+		})
+	}
+}
+
+func TestUnsortedPageIsReportedBeforeThePagedWrite(t *testing.T) {
+	// Page without a sort is the error the caller has to fix either way, and it
+	// comes from Err() like every other build error.
+	_, err := q().Where("name", "=", "Ada").Page(2, 20).Delete(context.Background())
+	if !errors.Is(err, good.ErrUnsortedPage) {
+		t.Errorf("want ErrUnsortedPage, got %v", err)
+	}
+}
+
+func TestDeleteOneRefusesASortedQuery(t *testing.T) {
+	// The delete command takes no sort, so the server would remove whichever
+	// document it liked while the call reads as "delete the newest".
+	_, err := q().Where("name", "=", "Ada").Sort("-age").DeleteOne(context.Background())
+	if !errors.Is(err, good.ErrSortedDelete) {
+		t.Fatalf("want ErrSortedDelete, got %v", err)
+	}
+	if msg := err.Error(); msg != "good: DeleteOne: "+good.ErrSortedDelete.Error() {
+		t.Errorf("unexpected message shape: %q", msg)
+	}
+}
+
+func TestWriteTerminalReportsTheUpdateError(t *testing.T) {
+	// An error made while building the update surfaces from the terminal, the
+	// same way one made while building the query does — and with one "good: ".
+	ctx := context.Background()
+	bad := good.Set(bson.M{"$x": 1})
+
+	for call, err := range map[string]error{
+		"Update":    first(q().Where("name", "=", "Ada").Update(ctx, bad)),
+		"UpdateOne": first(q().Where("name", "=", "Ada").UpdateOne(ctx, bad)),
+		"Upsert":    first(q().Where("name", "=", "Ada").Upsert(ctx, bad)),
+	} {
+		if !errors.Is(err, good.ErrReservedField) {
+			t.Errorf("%s: want ErrReservedField, got %v", call, err)
+		}
+		if strings.Count(err.Error(), "good: ") != 1 {
+			t.Errorf("%s: package name repeated: %q", call, err.Error())
+		}
+	}
+}
+
+func TestWriteTerminalRefusesAnEmptyUpdate(t *testing.T) {
+	ctx := context.Background()
+	var empty good.Update
+
+	_, err := q().Where("name", "=", "Ada").UpdateOne(ctx, &empty)
+	if !errors.Is(err, good.ErrEmptyUpdate) {
+		t.Fatalf("want ErrEmptyUpdate, got %v", err)
+	}
+	if msg := err.Error(); msg != "good: UpdateOne: "+good.ErrEmptyUpdate.Error() {
+		t.Errorf("unexpected message shape: %q", msg)
+	}
+}
+
+func TestWriteTerminalTakesAnUpdateByValue(t *testing.T) {
+	// var u good.Update; u.Set(...) leaves the caller holding a value, not a
+	// pointer, and passing it must work rather than marshalling to nothing.
+	var u good.Update
+	u.Set(bson.M{"$x": 1})
+
+	_, err := q().Where("name", "=", "Ada").UpdateOne(context.Background(), u)
+	if !errors.Is(err, good.ErrReservedField) {
+		t.Errorf("want the update's own error, got %v", err)
+	}
+}
+
+func TestRawUpdateReachesTheDriverUntouched(t *testing.T) {
+	// A hand-written update document is the escape hatch, so it is not checked
+	// here: an empty one is the driver's error to give, not ErrEmptyUpdate.
+	c := offline(t)
+	_, err := c.Where("name", "=", "Ada").UpdateOne(context.Background(), bson.M{})
+	if errors.Is(err, good.ErrEmptyUpdate) {
+		t.Fatalf("want the driver's error, got ours: %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "update document") {
+		t.Errorf("want the driver's update-document error, got %v", err)
+	}
+}
+
+func TestUpsertPassesTheDriverOption(t *testing.T) {
+	// No server needed to see that Upsert is UpdateOne plus one option: the
+	// caller's own option is applied after ours, so setting it false wins and
+	// the two calls become the same call.
+	c := offline(t)
+	ctx := context.Background()
+	u := good.Set(bson.M{"name": "Ada"})
+
+	// Both reach for a server, which is not there; what matters is that neither
+	// is rejected by this package.
+	for _, err := range []error{
+		first(c.Where("name", "=", "Ada").Upsert(ctx, u)),
+		first(c.Where("name", "=", "Ada").Upsert(ctx, u, options.UpdateOne().SetUpsert(false))),
+	} {
+		if err == nil {
+			t.Fatal("want a driver error, got nil")
+		}
+		for _, ours := range []error{
+			good.ErrEmptyUpdate, good.ErrUnfilteredWrite, good.ErrPagedWrite,
+		} {
+			if errors.Is(err, ours) {
+				t.Errorf("rejected by this package: %v", err)
+			}
+		}
+	}
+}
+
+// first is for the two-result terminals, where only the error is under test.
+func first[R any](_ R, err error) error { return err }
