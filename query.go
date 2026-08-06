@@ -184,7 +184,7 @@ func (q *Query[T]) Filter() bson.M { return q.filter }
 // [ErrReservedField], since the server rejects those as projection keys.
 func (q *Query[T]) Select(fields ...string) *Query[T] {
 	for _, f := range fields {
-		if err := checkProjField("Select", f); err != nil {
+		if err := checkField("Select", f); err != nil {
 			return q.fail(err)
 		}
 		if q.excludes {
@@ -210,7 +210,7 @@ func (q *Query[T]) Select(fields ...string) *Query[T] {
 // as in Select.
 func (q *Query[T]) Omit(fields ...string) *Query[T] {
 	for _, f := range fields {
-		if err := checkProjField("Omit", f); err != nil {
+		if err := checkField("Omit", f); err != nil {
 			return q.fail(err)
 		}
 		if f != "_id" {
@@ -232,9 +232,10 @@ func (q *Query[T]) Omit(fields ...string) *Query[T] {
 // It is the query's own slice, not a copy.
 func (q *Query[T]) Projection() bson.D { return q.proj }
 
-// checkProjField rejects the two field names a projection cannot carry, naming
-// the call that was given one.
-func checkProjField(call, field string) error {
+// checkField rejects the two field names no document path can carry, naming the
+// call that was given one. Shared by the projection builders and by [Update],
+// which refuse the same two names [Query.Where] does.
+func checkField(call, field string) error {
 	if strings.TrimSpace(field) == "" {
 		return fmt.Errorf("good: %s: %w", call, ErrEmptyField)
 	}

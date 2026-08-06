@@ -54,6 +54,22 @@ var (
 	// documents between one request and the next.
 	ErrUnsortedPage = errors.New("paging needs a sort")
 
+	// ErrEmptyUpdate means an [Update] would write nothing: an operator given no
+	// fields, an array operator given no values, or an update with no operators
+	// at all reaching a write terminal.
+	//
+	// The last of those the driver rejects on its own. The others the server
+	// accepts: verified against mongo:8, an update of {"$set": {}} matches a
+	// document, modifies nothing and returns no error — so a PATCH handler whose
+	// field map came out empty would report a successful write that never
+	// happened. That is the silent success this package exists not to have.
+	ErrEmptyUpdate = errors.New("update has nothing to write")
+
+	// ErrBadUpdateOp means [Update.Op] was given an operator name that does not
+	// begin with "$". Only the shape is checked, not the name: an operator this
+	// package has no method for is the reason Op exists.
+	ErrBadUpdateOp = errors.New(`update operator must begin with "$"`)
+
 	// ErrNoCollection means a query built by [NewQuery] reached a terminal
 	// method. Such a query can be built and inspected, but not run.
 	ErrNoCollection = errors.New("query has no collection")
