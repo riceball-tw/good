@@ -547,3 +547,271 @@ func ExampleDecode_nilCursor() {
 	// good: Decode: nil cursor
 	// true
 }
+
+// An Update is built one operator at a time and passed to a write terminal. The
+// zero value is ready to use, so no constructor is required.
+func ExampleUpdate() {
+	var u good.Update
+	u.Set(bson.M{"status": "active"}).Inc("version", 1).CurrentDate("updated_at")
+
+	fmt.Println(show(u.Doc()))
+	// Output:
+	// {"$currentDate":{"updated_at":true},"$inc":{"version":1},"$set":{"status":"active"}}
+}
+
+// The whole operator set in one update, so each one's shape is documented as
+// more than a name.
+func ExampleUpdate_operators() {
+	u := good.Set(bson.M{"name": "Ada"}).
+		SetOnInsert(bson.M{"created_at": "2026-01-01"}).
+		Unset("nickname").
+		Inc("logins", 1).
+		Mul("score", 2).
+		Min("floor", 0).
+		Max("ceiling", 100).
+		Rename("mail", "email").
+		CurrentDate("updated_at").
+		Push("tags", "go", "db").
+		AddToSet("roles", "admin").
+		Pull("flags", "draft").
+		PullAll("codes", "a", "b").
+		PopFirst("queue").
+		PopLast("history")
+
+	fmt.Println(show(u.Doc()))
+	// Output:
+	// {"$addToSet":{"roles":"admin"},"$currentDate":{"updated_at":true},"$inc":{"logins":1},"$max":{"ceiling":100},"$min":{"floor":0},"$mul":{"score":2},"$pop":{"history":1,"queue":-1},"$pull":{"flags":"draft"},"$pullAll":{"codes":["a","b"]},"$push":{"tags":{"$each":["go","db"]}},"$rename":{"mail":"email"},"$set":{"name":"Ada"},"$setOnInsert":{"created_at":"2026-01-01"},"$unset":{"nickname":""}}
+}
+
+// Set is the partial change: the fields named are written, everything else in
+// the document is left alone.
+func ExampleSet() {
+	users := good.Coll[User](db.Collection("users"))
+
+	res, err := users.Where("_id", "=", "507f1f77bcf86cd799439011").
+		UpdateOne(ctx, good.Set(bson.M{"email": "ada@example.com"}))
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(res.MatchedCount)
+}
+
+// SetOnInsert fills in the fields that belong to a document's creation, so an
+// Upsert that turns out to be an update leaves them as they were.
+func ExampleSetOnInsert() {
+	counters := good.Coll[User](db.Collection("counters"))
+
+	_, err := counters.Where("day", "=", "2026-08-05").
+		Upsert(ctx, good.Inc("hits", 1).SetOnInsert(bson.M{"created_at": "2026-08-05"}))
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// Unset removes fields. MongoDB wants a value for each one and ignores it, so
+// this fills the placeholder in.
+func ExampleUnset() {
+	fmt.Println(show(good.Unset("nickname", "note").Doc()))
+	// Output:
+	// {"$unset":{"nickname":"","note":""}}
+}
+
+// Inc is the reason to update rather than read, add and write back: the server
+// does the addition, so two callers incrementing at once both count.
+func ExampleInc() {
+	posts := good.Coll[User](db.Collection("posts"))
+
+	if _, err := posts.Query().ID("507f1f77bcf86cd799439011").
+		UpdateOne(ctx, good.Inc("views", 1)); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// Push appends to an array. Several values are several elements; pushing twice
+// adds up rather than the second call replacing the first.
+func ExamplePush() {
+	u := good.Push("tags", "go").Push("tags", "db", "mongo")
+
+	fmt.Println(show(u.Doc()))
+	// Output:
+	// {"$push":{"tags":{"$each":["go","db","mongo"]}}}
+}
+
+// One value is one element, whatever that value is — so a slice pushed as a
+// single value becomes a nested array. Spread it to append its elements.
+func ExampleUpdate_Push() {
+	vals := []any{"go", "db"}
+
+	fmt.Println(show(good.Push("tags", vals).Doc()))
+	fmt.Println(show(good.Push("tags", vals...).Doc()))
+	// Output:
+	// {"$push":{"tags":["go","db"]}}
+	// {"$push":{"tags":{"$each":["go","db"]}}}
+}
+
+// Op reaches an operator this package has no method for. Only the "$" is
+// checked: which operator it is, is your business.
+func ExampleUpdate_Op() {
+	u := new(good.Update).Op("$bit", bson.M{"flags": bson.M{"or": 4}})
+
+	fmt.Println(show(u.Doc()))
+	// Output:
+	// {"$bit":{"flags":{"or":4}}}
+}
+
+// Doc is the update as built so far: log it, assert on it, or hand it to a
+// driver call this package does not wrap.
+func ExampleUpdate_Doc() {
+	coll := db.Collection("users")
+
+	u := good.Set(bson.M{"name": "Ada"})
+	if _, err := coll.UpdateOne(ctx, bson.M{"name": "Ada"}, u.Doc()); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// An update that would write nothing is refused where the mistake was made: the
+// server takes {"$set": {}}, changes nothing and reports no error, so the write
+// a caller thought they made would silently not have happened.
+func ExampleUpdate_Err() {
+	u := good.Set(bson.M{})
+
+	fmt.Println(u.Err())
+	fmt.Println(errors.Is(u.Err(), good.ErrEmptyUpdate))
+	// Output:
+	// good: Set: update has nothing to write
+	// true
+}
+
+// An operator name that is not one is refused too: the driver rejects an update
+// document whose first key does not begin with "$".
+func ExampleUpdate_Op_badOperator() {
+	u := new(good.Update).Op("set", bson.M{"name": "Ada"})
+
+	fmt.Println(u.Err())
+	fmt.Println(errors.Is(u.Err(), good.ErrBadUpdateOp))
+	// Output:
+	// good: Op("set"): update operator must begin with "$"
+	// true
+}
+
+// Update writes to every match. MatchedCount is the count that says whether
+// anything was found — an update to the value already stored modifies nothing.
+func ExampleQuery_Update() {
+	users := good.Coll[User](db.Collection("users"))
+
+	res, err := users.Where("status", "=", "trial").
+		Update(ctx, good.Set(bson.M{"status": "expired"}))
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(res.MatchedCount, res.ModifiedCount)
+}
+
+// An update document written by hand goes straight to the driver, so nothing
+// here has to know about the operator you need.
+func ExampleQuery_Update_raw() {
+	users := good.Coll[User](db.Collection("users"))
+
+	_, err := users.Where("status", "=", "trial").
+		Update(ctx, bson.M{"$set": bson.M{"status": "expired"}})
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// UpdateOne writes to one match, the first in the query's sort.
+func ExampleQuery_UpdateOne() {
+	jobs := good.Coll[User](db.Collection("jobs"))
+
+	_, err := jobs.Where("status", "=", "pending").Sort("created_at").
+		UpdateOne(ctx, good.Set(bson.M{"status": "running"}))
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// Upsert updates the one match or inserts when there is none. The inserted
+// document is built from the update and from the filter's equality conditions.
+func ExampleQuery_Upsert() {
+	counters := good.Coll[User](db.Collection("counters"))
+
+	res, err := counters.Where("day", "=", "2026-08-05").Upsert(ctx, good.Inc("hits", 1))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if res.UpsertedID != nil {
+		log.Print("first hit of the day")
+	}
+}
+
+// Replace overwrites the whole document, so every field the new one does not
+// carry is lost. That is what makes it the wrong call for a partial change.
+func ExampleQuery_Replace() {
+	users := good.Coll[User](db.Collection("users"))
+
+	u, err := users.Query().ID("507f1f77bcf86cd799439011").One(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	u.Email = "ada@example.com"
+
+	if _, err := users.Query().ID(u.ID).Replace(ctx, u); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// Delete removes every match.
+func ExampleQuery_Delete() {
+	sessions := good.Coll[User](db.Collection("sessions"))
+
+	res, err := sessions.Where("age", "<", 0).Delete(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(res.DeletedCount)
+}
+
+// A write with no filter would match every document in the collection. Emptying
+// a collection is a real request, so it goes through the embedded driver
+// collection, where it cannot be a forgotten Where.
+func ExampleQuery_Delete_unfiltered() {
+	_, err := good.NewQuery[User]().Delete(context.Background())
+	fmt.Println(err)
+	fmt.Println(errors.Is(err, good.ErrUnfilteredWrite))
+
+	// What to write when you mean it:
+	//
+	//	users.DeleteMany(ctx, bson.M{})
+	//
+	// Output:
+	// good: Delete: write with no filter would match every document
+	// true
+}
+
+// Skip and limit shape a read, and no write command takes either. A limit that
+// was quietly dropped here would delete every match instead of the few asked
+// for, so it is refused.
+func ExampleQuery_Delete_limit() {
+	q := good.NewQuery[User]().Where("status", "=", "stale").Limit(10)
+
+	_, err := q.Delete(context.Background())
+	fmt.Println(err)
+	fmt.Println(errors.Is(err, good.ErrPagedWrite))
+	// Output:
+	// good: Delete: skip and limit do not apply to a write
+	// true
+}
+
+// DeleteOne removes one match, whichever the server picks — and refuses a sorted
+// query rather than pretend to honour it, since the delete command takes no sort.
+func ExampleQuery_DeleteOne() {
+	q := good.NewQuery[User]().Where("status", "=", "stale").Sort("-age")
+
+	_, err := q.DeleteOne(context.Background())
+	fmt.Println(err)
+	fmt.Println(errors.Is(err, good.ErrSortedDelete))
+	// Output:
+	// good: DeleteOne: DeleteOne takes no sort
+	// true
+}

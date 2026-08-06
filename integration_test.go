@@ -539,3 +539,298 @@ func TestIntegrationNativeDriverStillWorks(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// writing
+// ---------------------------------------------------------------------------
+
+// one is the document assertions in this section read back.
+func one(t *testing.T, c good.Collection[User], name string) User {
+	t.Helper()
+	u, err := c.Where("name", "=", name).One(context.Background())
+	if err != nil {
+		t.Fatalf("read back %q: %v", name, err)
+	}
+	return u
+}
+
+func TestIntegrationUpdateOne(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("name", "=", "Ada").
+		UpdateOne(ctx, good.Set(bson.M{"email": "ada@work.example"}).Inc("age", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, res.MatchedCount, int64(1))
+	eq(t, res.ModifiedCount, int64(1))
+
+	ada := one(t, c, "Ada")
+	eq(t, ada.Email, "ada@work.example")
+	eq(t, ada.Age, 37)
+}
+
+func TestIntegrationUpdateManyCounts(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("age", ">=", 18).Update(ctx, good.Set(bson.M{"email": "x@y.z"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, res.MatchedCount, int64(2))
+	eq(t, res.ModifiedCount, int64(2))
+}
+
+func TestIntegrationAMatchedUpdateCanModifyNothing(t *testing.T) {
+	// Why MatchedCount is the count that answers "was it there": setting a field
+	// to the value it already holds modifies nothing, and reading ModifiedCount
+	// as "found" would turn that into a 404.
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("name", "=", "Ada").Update(ctx, good.Set(bson.M{"age": 36}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, res.MatchedCount, int64(1))
+	eq(t, res.ModifiedCount, int64(0))
+}
+
+func TestIntegrationUpdateOneHonoursTheSort(t *testing.T) {
+	// MongoDB 8.0 and up take a sort on updateOne, which is what makes "update
+	// the oldest" one call rather than a read followed by a write.
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	if _, err := c.Where("age", ">", 0).Sort("-age").
+		UpdateOne(ctx, good.Set(bson.M{"email": "eldest@example.com"})); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, one(t, c, "Cleo").Email, "eldest@example.com")
+	eq(t, one(t, c, "Ada").Email, "ada@example.com")
+}
+
+func TestIntegrationSortedUpdateManyRuns(t *testing.T) {
+	// A sort on a write that touches every match means nothing, so it is
+	// documented and ignored rather than refused — the query still runs.
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("age", ">", 0).Sort("-age").
+		Update(ctx, good.Set(bson.M{"email": "all@example.com"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, res.MatchedCount, int64(3))
+}
+
+func TestIntegrationUpsertInsertsWhenNothingMatches(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("name", "=", "Dora").
+		Upsert(ctx, good.Inc("age", 1).SetOnInsert(bson.M{"email": "dora@example.com"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.UpsertedID == nil {
+		t.Fatalf("want an inserted id, got %+v", res)
+	}
+
+	// The insert is built from the update and from the filter's equality
+	// conditions, which is where the name comes from.
+	dora := one(t, c, "Dora")
+	eq(t, dora.Age, 1)
+	eq(t, dora.Email, "dora@example.com")
+}
+
+func TestIntegrationUpsertUpdatesWhenSomethingMatches(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("name", "=", "Ada").
+		Upsert(ctx, good.Inc("age", 1).SetOnInsert(bson.M{"email": "never@example.com"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.UpsertedID != nil {
+		t.Errorf("want an update, got an insert: %+v", res)
+	}
+	eq(t, res.MatchedCount, int64(1))
+
+	ada := one(t, c, "Ada")
+	eq(t, ada.Age, 37)
+	eq(t, ada.Email, "ada@example.com") // SetOnInsert did not fire
+}
+
+func TestIntegrationUpsertCallerOptionWins(t *testing.T) {
+	// Caller options are applied after this package's, so switching upsert off
+	// turns Upsert back into UpdateOne.
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("name", "=", "Dora").
+		Upsert(ctx, good.Set(bson.M{"age": 1}), options.UpdateOne().SetUpsert(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.UpsertedID != nil {
+		t.Errorf("caller's option lost: %+v", res)
+	}
+	eq(t, res.MatchedCount, int64(0))
+}
+
+func TestIntegrationReplaceDropsAbsentFields(t *testing.T) {
+	// Replacement is not a partial change: every field the new document does not
+	// carry is written as the zero value of T, or dropped where the struct tag
+	// says omitempty.
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	if _, err := c.Where("name", "=", "Ada").Replace(ctx, User{Name: "Ada"}); err != nil {
+		t.Fatal(err)
+	}
+	ada := one(t, c, "Ada")
+	eq(t, ada.Age, 0)
+	eq(t, ada.Email, "")
+	eq(t, ada.Tags, []string(nil))
+}
+
+func TestIntegrationReplaceHonoursTheSort(t *testing.T) {
+	// Replace takes a sort for the same reason UpdateOne does: it writes one
+	// document, so which one it writes has to be sayable.
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	if _, err := c.Where("age", ">", 0).Sort("-age").
+		Replace(ctx, User{Name: "Eldest"}); err != nil {
+		t.Fatal(err)
+	}
+
+	left, err := c.Query().Sort("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(left), []string{"Ada", "Bob", "Eldest"}) // Cleo, at 42, was replaced
+}
+
+func TestIntegrationDeleteCounts(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("age", ">=", 18).Delete(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, res.DeletedCount, int64(2))
+
+	left, err := c.Where("age", ">", 0).All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(left), []string{"Bob"})
+}
+
+func TestIntegrationDeleteOneRemovesOne(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("age", ">=", 18).DeleteOne(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, res.DeletedCount, int64(1))
+}
+
+func TestIntegrationPushAccumulatesOnTheServer(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	if _, err := c.Where("name", "=", "Ada").
+		UpdateOne(ctx, good.Push("tags", "db").Push("tags", "mongo")); err != nil {
+		t.Fatal(err)
+	}
+	eq(t, one(t, c, "Ada").Tags, []string{"go", "db", "mongo"})
+}
+
+func TestIntegrationAnEmptyOperatorIsASilentNoOp(t *testing.T) {
+	// Why ErrEmptyUpdate is a refusal and not a passthrough: the server does not
+	// mind {"$set": {}} at all. It matches the document, writes nothing, and
+	// reports no error — so a handler whose field map came out empty would answer
+	// "saved" having saved nothing. The raw document gets here through the
+	// escape hatch, which is not checked.
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.Where("name", "=", "Ada").UpdateOne(ctx, bson.M{"$set": bson.M{}})
+	if err != nil {
+		t.Fatalf("the server used to reject this; it no longer does: %v", err)
+	}
+	eq(t, res.MatchedCount, int64(1))
+	eq(t, res.ModifiedCount, int64(0))
+}
+
+func TestIntegrationTheServerRejectsTheFieldNamesBuildTimeRefuses(t *testing.T) {
+	// Why ErrEmptyField and ErrReservedField reach into an update document: both
+	// shapes are ones the server refuses, so refusing them a round trip earlier
+	// costs nothing. Measured against mongo:8:
+	//
+	//	{"$set": {"$x": 1}} → The dollar ($) prefixed field '$x' in '$x' is not
+	//	                      allowed in the context of an update's replacement document
+	//	{"$set": {"":   1}} → An empty update path is not valid
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	for _, tt := range []struct {
+		name   string
+		update bson.M
+	}{
+		{"a reserved field name", bson.M{"$set": bson.M{"$x": 1}}},
+		{"an empty field name", bson.M{"$set": bson.M{"": 1}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := c.Where("name", "=", "Ada").UpdateOne(ctx, tt.update)
+			if err == nil {
+				t.Fatal("want the server's rejection, got nil")
+			}
+			t.Logf("server says: %v", err)
+		})
+	}
+}
+
+func TestIntegrationEmptyingACollectionGoesThroughTheDriver(t *testing.T) {
+	// ErrUnfilteredWrite costs no capability: the embedded collection is one
+	// call away, and typing it is the point.
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	res, err := c.DeleteMany(ctx, bson.M{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, res.DeletedCount, int64(3))
+
+	left, err := c.Query().All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, left, []User{})
+}
