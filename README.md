@@ -353,6 +353,37 @@ users.Query().Delete(ctx)
 Three refusals, all at build time, none of them a capability lost: emptying a collection is
 `users.DeleteMany(ctx, bson.M{})` on the embedded driver collection, where you have to mean it.
 
+### 15. The count that counted the wrong thing, and the yes/no that cost a full scan
+
+The driver has two counting calls, and the fast one takes no filter at all:
+
+```go
+n, err := coll.CountDocuments(ctx, bson.M{"status": "active"})   // accurate
+n, err := coll.EstimatedDocumentCount(ctx)                       // fast — and no filter parameter
+```
+
+So the mistake is not forgetting the filter, it is believing you passed one: the dashboard shows a
+plausible number that happens to be every document in the collection.
+
+The other one is existence. Written as a count, the server has to visit every match to answer one bit:
+
+```go
+n, err := coll.CountDocuments(ctx, bson.M{"email": e})
+if n > 0 { ... }                                     // 500k matches, 500k visited, one bit returned
+```
+
+Written correctly it stops at the first hit, and costs a projection plus a three-way error triage —
+which is where it goes wrong. `mongo.ErrNoDocuments` returned as an error makes "no such user" a 500;
+`err == nil` read as the whole answer turns an unreachable server into a clean business answer, and
+"this email is free" is a bad thing to invent.
+
+```go
+n, err := users.Where("status", "=", "active").Count(ctx)   // filter is already on the query
+ok, err := users.Where("email", "=", e).Exists(ctx)         // _id only, stops at the first hit
+```
+
+`Exists` returns `(false, nil)` for nothing matched and passes every other error up as it is.
+
 ## "Why not just use the driver?"
 
 Goo Driver IS MongoDB Go driver extended with a fluent builder API. You are. That is the point of the design, and it is what separates this from an ORM:
@@ -615,6 +646,43 @@ Both take driver options as trailing arguments, applied after the query's own so
 users.Query().Sort("-age").All(ctx,
     options.Find().SetSort(bson.D{{Key: "name", Value: 1}}))   // sorted by name
 ```
+
+### `Count` and `Exists` — how many, and whether any
+
+```go
+n, err := users.Where("status", "=", "active").Count(ctx)   // int64
+ok, err := users.Where("email", "=", e).Exists(ctx)         // bool
+```
+
+`Count` honours the skip and the limit, so a count and the page it belongs to agree. The total a pager
+needs is the count of the query before it was paged — or with the paging set back to zero, which is the
+same as never having called it:
+
+```go
+q := users.Where("status", "=", "active").Sort("-created_at", "_id")
+
+total, err := q.Count(ctx)              // every match
+page, err := q.Page(2, 20).All(ctx)
+total, err = q.Skip(0).Limit(0).Count(ctx)   // asked in the other order
+```
+
+It ignores the sort and the projection, because the count command takes neither. It is the accurate
+count, including for an empty filter, so it costs a pass over the matches; the O(1) approximation is
+`users.EstimatedDocumentCount(ctx)` on the embedded driver collection, and it takes no filter.
+
+`Exists` asks for one document and only its `_id`, so the server stops at the first hit. It ignores the
+paging as well, and answers the same question on a paged query as on the query it was paged from — a
+`bool` has nowhere to put "on this page", and one that answered `false` for page 5 of something with 50
+matches would read as "no such thing". Ask a number for that:
+
+```go
+anyAtAll, err := q.Exists(ctx)
+onThisPage, err := q.Page(5, 20).Count(ctx)   // > 0
+```
+
+Nothing matched is `(false, nil)`. Every other error comes back as it is, so an unreachable server is
+never reported as "nothing matched". An unsorted `Page` is still `ErrUnsortedPage` on both, paging
+ignored or not: the mistake is the `Page` call, not the terminal that follows it.
 
 ### Writing
 

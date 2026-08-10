@@ -137,15 +137,12 @@ arbitrary document. Both are now errors, along with the empty filter.
 
 ### Slice 5 — count and exists
 
-Ship: `Count` (honours skip+limit), `Exists` (`_id`-only projection, honours skip, ignores limit).
+**Done** — see the decisions log below. Shipped `Count` (honours skip and limit, ignores sort and
+projection, takes `options.CountOptions`) and `Exists` (`_id`-only projection, ignores skip, limit and
+sort, takes `options.FindOneOptions`). No new sentinels.
 
-Review — **carry-over issue (REVIEW #7):** `Exists` and `Count` answer subtly different questions on
-a paginated query. Sunday-driver documents it. Decide whether that is good enough or whether
-`Exists` should ignore skip too ("does anything match at all") and paging-aware existence should be
-`Count() > 0`. State the choice in the doc comment either way.
-
-Tests: `Count` with skip/limit; `Exists` true/false; `Exists` maps `mongo.ErrNoDocuments` to
-`(false, nil)` and any other error to `(false, err)`.
+The carry-over issue (REVIEW #7) resolved as: `Exists` ignores the skip too, so it answers "does
+anything match at all", and paging-aware existence is `Count() > 0`.
 
 ### Slice 6 — string matching
 
@@ -458,6 +455,37 @@ because its message carries the operator too.
 single-document writes, so slice 4's `DeleteOne` refusal points at the driver's version in the meantime.
 Pulling them forward would have made slice 4 the whole write surface in one commit.
 
+**Slice 5, `Count` honours skip and limit; `Exists` ignores both.** The asymmetry is the answer to
+REVIEW #7, and it rests on what each return type can carry. `options.CountOptions` in v2.8.0 has `Skip`
+and `Limit` — the driver turns `CountDocuments` into `[{$match}, {$skip}?, {$limit}?, {$group}]`, read
+from the source — so honouring them is the driver's own semantics, and `Count` means "how many this
+query would return". A `bool` has nowhere to put "on this page": upstream's skip-honouring `Exists`
+answers `false` for `Page(5, 20)` on a query with 50 matches, which reads as "no such thing" in the
+guard clause it was written for. So `Exists` means "does anything match at all" and page-scoped
+existence is `Count() > 0`, one call and already correct. The precedent for documenting rather than
+erroring is slice 2b's inert `Limit` on `One`, and the line it drew holds here: a read that ignores an
+option loses an answer, a write that ignores one loses data.
+
+**Slice 5, the total for a pager is `Count` before `Page`, or `Skip(0).Limit(0)`.** No `CountAll`, no
+`{items, total}` type: zero already means "not set" for both, so resetting is expressible, and the
+common order — count, then page — needs nothing at all. Same reasoning as slice 2b's refusal to ship a
+page-token codec.
+
+**Slice 5, an unsorted `Page` is still an error at `Exists`.** `check()` runs first at every terminal,
+so `Page(2, 20).Exists(ctx)` reports `ErrUnsortedPage` even though `Exists` then ignores the paging.
+The mistake is the `Page` call, and which terminal follows it does not change that. Noted here because
+slice 8's `Clone` meets the same rule.
+
+**Slice 5, both terminals take driver options.** `Count` takes `options.CountOptions` and `Exists`
+takes `options.FindOneOptions`, each prepended so the caller wins, as everywhere else — upstream's
+`Exists` took none. That is also the escape hatch for a hint or a collation, and for a caller who
+really does want the skip back (`options.FindOne().SetSkip(n)`).
+
+**Slice 5, no `EstimatedCount` method.** The cheap count is a different question — it takes no filter
+and belongs to the collection, not to a query — so it stays where it already is, on the embedded
+`coll.EstimatedDocumentCount`, named in `Count`'s doc comment. Wrapping it would add a method that
+ignores the query it hangs off.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -474,7 +502,8 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 | `Select`/`Omit` mixing unvalidated | Fixed upstream | Slice 2a (done) |
 | Empty field name unvalidated | Fixed upstream | Slice 1 |
 | Sort inconsistent across write terminals | Verified against v2.8.0: `UpdateOne`/`Replace` carry it, `Update`/`Delete` ignore it, `DeleteOne` refuses it | Slice 4 (done) |
-| `Exists` vs `Count` paging semantics | Open (documented only) | Slice 5 (decide) |
+| `Exists` vs `Count` paging semantics | Resolved: `Count` honours skip and limit, `Exists` ignores both and means "any match at all" | Slice 5 (done) |
+| Upstream `Exists` honours skip, so page 5 of 50 matches answers `false` | Not previously raised as a defect, only as a difference | Slice 5 (done) |
 | README LOC claim stale | Open | Slice 12 |
 | `go` directive too high for a library | Open | Step 0.2 |
 | `Update.Op` on a nil map receiver | Fixed: `Update` is a struct with pointer receivers | Slice 4 (done) |
