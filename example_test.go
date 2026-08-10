@@ -522,6 +522,84 @@ func ExampleQuery_All_optionsWin() {
 	log.Print(len(got)) // email came back, name did not
 }
 
+// Count counts the matches. It is the accurate count, so it is also the one that
+// costs a pass over them; coll.EstimatedDocumentCount(ctx) on the embedded
+// collection is the O(1) approximation, and takes no filter at all.
+func ExampleQuery_Count() {
+	users := good.Coll[User](db.Collection("users"))
+
+	n, err := users.Where("status", "=", "active").Count(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("%d active", n)
+}
+
+// Count honours the skip and the limit, so the total a pager needs is the count
+// of the query before it was paged.
+func ExampleQuery_Count_total() {
+	users := good.Coll[User](db.Collection("users"))
+	q := users.Where("status", "=", "active").Sort("-created_at", "_id")
+
+	total, err := q.Count(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	page, err := q.Page(2, 20).All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(total, len(page))
+
+	// Asked in the other order, set the paging back to zero — which is the same
+	// as never having called it:
+	//
+	//	total, err := q.Skip(0).Limit(0).Count(ctx)
+}
+
+// Exists asks for one document and only its _id, so the server stops at the
+// first hit. Counting instead makes it visit every match to answer one bit.
+func ExampleQuery_Exists() {
+	users := good.Coll[User](db.Collection("users"))
+
+	taken, err := users.Where("email", "=", "ada@example.com").Exists(ctx)
+	if err != nil {
+		// Not "nothing matched" — that is (false, nil). This is a real failure.
+		log.Fatal(err)
+	}
+	log.Print(taken)
+}
+
+// Exists ignores the paging, so it answers the same question on a paged query as
+// on the query it was paged from. Ask a number for "is there anything on this
+// page".
+func ExampleQuery_Exists_paged() {
+	users := good.Coll[User](db.Collection("users"))
+	q := users.Where("status", "=", "active").Sort("_id")
+
+	anyAtAll, err := q.Exists(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	onPage5, err := q.Page(5, 20).Count(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Print(anyAtAll, onPage5 > 0)
+}
+
+// Ignoring the paging does not make an unsorted Page acceptable: the mistake is
+// the Page call, and every terminal reports the errors made while building.
+func ExampleQuery_Exists_unsortedPage() {
+	_, err := good.NewQuery[User]().Page(2, 20).Exists(context.Background())
+
+	fmt.Println(err)
+	fmt.Println(errors.Is(err, good.ErrUnsortedPage))
+	// Output:
+	// good: Page(2, 20): paging needs a sort
+	// true
+}
+
 // Decode drains a cursor from a call made directly on the embedded driver
 // collection, taking that call's error so no check is needed in between.
 func ExampleDecode() {

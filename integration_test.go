@@ -541,6 +541,155 @@ func TestIntegrationNativeDriverStillWorks(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// counting
+// ---------------------------------------------------------------------------
+
+func TestIntegrationCount(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	n, err := c.Where("age", ">=", 18).Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Errorf("filtered: got %d, want 2", n)
+	}
+
+	// An empty filter counts the collection, accurately.
+	n, err = c.Query().Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Errorf("unfiltered: got %d, want 3", n)
+	}
+}
+
+func TestIntegrationCountHonoursSkipAndLimit(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Three documents, two per page: page 2 holds one, so the count of the page
+	// and the page itself agree.
+	n, err := c.Query().Sort("name").Page(2, 2).Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("page 2: got %d, want 1", n)
+	}
+
+	// Past the end is zero, not an error.
+	n, err = c.Query().Sort("name").Page(3, 2).Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("page 3: got %d, want 0", n)
+	}
+}
+
+func TestIntegrationPagingBackToZeroCountsEveryMatch(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// The total of an already-paged query, which is what a pager needs.
+	q := c.Query().Sort("name").Page(2, 2)
+	n, err := q.Skip(0).Limit(0).Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Errorf("got %d, want 3", n)
+	}
+}
+
+func TestIntegrationCountCallerOptionsAreForwarded(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	n, err := c.Query().Limit(3).Count(ctx, options.Count().SetLimit(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("got %d, want 1", n)
+	}
+}
+
+func TestIntegrationExists(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	ok, err := c.Where("name", "=", "Ada").Exists(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Error("Ada: want true")
+	}
+
+	// Nothing matched is (false, nil): the driver's ErrNoDocuments is an answer
+	// here, not a failure.
+	ok, err = c.Where("name", "=", "Nobody").Exists(ctx)
+	if err != nil {
+		t.Fatalf("want no error, got %v", err)
+	}
+	if ok {
+		t.Error("Nobody: want false")
+	}
+}
+
+func TestIntegrationExistsIgnoresThePaging(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Page 5 of 20 holds nothing, and Exists still answers the question it is
+	// named for: does anything match at all.
+	ok, err := c.Query().Sort("name").Page(5, 20).Exists(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok {
+		t.Error("want true")
+	}
+
+	// "Is there anything on this page" is the number's job.
+	n, err := c.Query().Sort("name").Page(5, 20).Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("page 5: got %d, want 0", n)
+	}
+}
+
+func TestIntegrationExistsPassesARealErrorThrough(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Only ErrNoDocuments becomes (false, nil). Anything else must reach the
+	// caller, or an unreachable server would read as "nothing matched".
+	q := c.Query()
+	q.Filter()["$nonsense"] = 1
+	ok, err := q.Exists(ctx)
+	if err == nil {
+		t.Fatalf("want a server error, got %t", ok)
+	}
+	if ok {
+		t.Errorf("want false on error, got %t", ok)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // writing
 // ---------------------------------------------------------------------------
 
