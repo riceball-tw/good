@@ -146,16 +146,9 @@ anything match at all", and paging-aware existence is `Count() > 0`.
 
 ### Slice 6 — string matching
 
-Ship: `contains`, `starts with`/`startswith`, `ends with`/`endswith`, `like`, `regex`, `str`, `like`
-translation.
-
-Review: the safety story is the point of this slice. `contains`/`starts with`/`ends with`/`like`
-quote regex metacharacters and force `$options: "i"` — safe to build from a search box. `regex` is
-raw, no injected flags (sunday-driver fixed this; keep it raw), and its doc comment must say "never
-hand this user input; for flags pass `bson.Regex{Pattern: p, Options: "i"}`".
-
-Tests: `contains(".*")` produces the quoted literal, not a wildcard; `like("%bo_b%")` → `^.*bo.b.*$`
-with the `b` literal; `regex` output has no `$options` key; anchors on starts/ends.
+**Done** — see the decisions log below. Shipped `contains`, `starts with`/`startswith`,
+`ends with`/`endswith`, `like` and `regex` on `Where`, with `ErrBadPattern` as the one new sentinel.
+The quoting operators force `$options: "i"`; `regex` stays raw, flags included.
 
 ### Slice 7 — composition
 
@@ -486,6 +479,45 @@ and belongs to the collection, not to a query — so it stays where it already i
 `coll.EstimatedDocumentCount`, named in `Count`'s doc comment. Wrapping it would add a method that
 ignores the query it hangs off.
 
+**Slice 6, five string operators on `Where`, not five methods.** `contains`/`starts with`/`ends with`/
+`like`/`regex` are values in the operator position, so they compose with everything `Where` already
+does — the `$and` fallback, the field-name checks, the deferred error — and add no surface. The split
+that matters is not method versus operator but quoted versus raw, and that one is in the names.
+
+**Slice 6, the quoting operators force `$options: "i"` and cannot be talked out of it.** A search box
+is the caller for all four, and a case-sensitive search from one is nearly always a bug rather than a
+choice. The caller who really wants case sensitivity has `regex` with a `bson.Regex`, which is the
+same escape hatch as everywhere else: the safe call is short, the sharp one is spelled out.
+
+**Slice 6, `regex` stays raw, down to the flags.** Upstream's earlier version injected `$options: "i"`
+into it, which is the ledger entry this slice closes: an escape hatch that edits the thing it passes
+through is not one, and `$options` beside a `bson.Regex` is an error from the server rather than a
+silently different pattern. Nothing is added, so `bson.Regex{Pattern: p, Options: "i"}` works and is
+the documented way to ask for flags.
+
+**Slice 6, a non-string pattern is `ErrBadPattern`, not `fmt.Sprint`.** Upstream had a `str(any)`
+helper that formatted anything. The formatted value is then quoted and searched for, so a `bson.M`
+becomes a hunt for the literal `map[$gt:3]` — legal, run, matches nothing, which is the failure this
+package exists to refuse. A named string type is still text and is accepted, via `reflect.Kind`. That
+is the opposite of `objectID`'s rule for a non-string and for the same reason: there another type is
+another kind of key, here another type is not a pattern at all. `regex` is unchecked, since a
+`bson.Regex` is a pattern too.
+
+**Slice 6, an empty pattern is documented, not refused.** `contains("")` matches every document whose
+field is a string, which is what "contains nothing" honestly means, and it is still a condition — a
+document without the field does not match. The blank search box is real, but the fix for it is in the
+handler that decided to build a filter, and a sentinel here would refuse a query that means exactly
+what it says. Same line as slice 2b's inert `Limit` on `One`: document a read that surprises, refuse a
+write that loses data.
+
+**Slice 6, no `%`/`_` escape in `like`.** SQL's `ESCAPE` clause would make the pattern language bigger
+in order to express a literal percent, which `contains("50%")` already expresses exactly. `like` is
+for wildcards; the quoting operators are for literals.
+
+**Slice 6, no `$text` and no Atlas Search.** `contains` is a scan on anything large, and the honest
+answer to that is an index decision plus a different query language, neither of which is a builder
+call. Said in the README rather than wrapped, so the ceiling is visible before it is hit.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -494,7 +526,9 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 |---|---|---|
 | `Clone` shallow copy corrupts base | Fixed upstream | Slice 8 (port fix + tests) |
 | `ID` hex heuristic guesses | Heuristic removed, not documented around | Slice 3 (`ID` strict, `IDHex` dropped, done) |
-| `regex` injected `$options:"i"` | Fixed upstream | Slice 6 (keep raw) |
+| `regex` injected `$options:"i"` | Fixed upstream, kept raw and pinned by a test that asserts no `$options` key | Slice 6 (done) |
+| Upstream `str(any)` formatted a non-string pattern with `fmt.Sprint` | Fixed: `ErrBadPattern`, with named string types still accepted | Slice 6 (done) |
+| README claimed no count builder and no `$regex` | Fixed: both shipped, so the claims were removed | Slice 6 (done) |
 | `Page` asymmetry | Fixed upstream | Slice 2b (done) |
 | `Sort` appends, so a repeated key builds a duplicate-key sort document | Not previously raised | Slice 2b (`setKey`, done) |
 | `sortDoc` trims before stripping the sign, so `"- name"` sorts by `" name"` | Not previously raised | Slice 2b (done) |

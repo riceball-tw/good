@@ -384,6 +384,32 @@ ok, err := users.Where("email", "=", e).Exists(ctx)         // _id only, stops a
 
 `Exists` returns `(false, nil)` for nothing matched and passes every other error up as it is.
 
+### 16. The search box that was a program
+
+A name search is one line, and the line is a regular expression built from whatever was typed:
+
+```go
+coll.Find(ctx, bson.M{"name": bson.M{"$regex": term, "$options": "i"}})
+```
+
+Type `C(` into that box and the server answers `Regular expression is invalid: missing closing
+parenthesis` — a 500 from a search. Type `.*` and everything matches. Type `C++` and it works, quietly
+meaning something else: a run of `C`s, so the results include every `Cleo` in the collection. Same box,
+same handler, working as designed.
+
+None of that is the driver's fault. `$regex` takes a pattern, and a search term is not a pattern until
+someone quotes it — and the quoting is the part that gets skipped, because the unquoted version works
+for every term without punctuation in it, which is most of them in testing.
+
+```go
+users.Where("name", "contains", term)   // quoted, case-insensitive, safe to build from input
+users.Where("name", "regex", pat)       // raw, yours, never from input
+```
+
+Both are here, and they are spelled differently on purpose. `contains`, `starts with`, `ends with` and
+`like` quote what you give them; `regex` adds nothing at all, not even the `i` flag, so the pattern is
+only ever the one you wrote.
+
 ## "Why not just use the driver?"
 
 Goo Driver IS MongoDB Go driver extended with a fluent builder API. You are. That is the point of the design, and it is what separates this from an ORM:
@@ -499,9 +525,53 @@ Equality produces a bare value, exactly as you would have written it by hand —
 | `<=` | `lte` | `$lte` |
 | `in` | | `$in` |
 | `nin` | `not in` | `$nin` |
+| `contains` | | `$regex` + `$options: "i"`, quoted |
+| `starts with` | `startswith` | the same, anchored with `^` |
+| `ends with` | `endswith` | the same, anchored with `$` |
+| `like` | | the same, from an SQL `LIKE` pattern |
+| `regex` | | `$regex`, raw |
 
 Operator case and surrounding spaces are forgiven: `"  GTE "` is `>=`. An operator not on this table is
 an error.
+
+The four quoting operators are the ones a search box can reach. Every regular-expression
+metacharacter in the value is a literal, and the match ignores case:
+
+```go
+users.Where("name", "contains", "C++")        // {"$regex": "C\\+\\+", "$options": "i"}
+users.Where("name", "starts with", "Ada")     // {"$regex": "^Ada", "$options": "i"}
+users.Where("email", "ends with", ".org")     // {"$regex": "\\.org$", "$options": "i"}
+users.Where("name", "like", "%bo_b%")         // {"$regex": "^.*bo.b.*$", "$options": "i"}
+```
+
+`like` takes the SQL pattern: `%` is any run of characters, `_` is any single one, everything else is
+a literal, and it is anchored at both ends — so `like("ada")` is an exact match, not a substring
+search. A literal `%` has no `like` spelling; that search is `contains("50%")`.
+
+They take a string, and a named string type counts. Anything else is `ErrBadPattern` rather than the
+`fmt.Sprint` of itself, which would be quoted and searched for: a `bson.M` handed to `contains` would
+look for the literal `map[$gt:3]`, a filter that runs and matches nothing. A number meant as text is
+`fmt.Sprint` at the call site, where you can see it.
+
+An empty pattern is not an error and is not "no condition" — every string contains the empty string,
+so it matches every document whose field is a string. A blank search box is worth checking for before
+you build a filter out of it.
+
+The cost is that a quoted pattern cannot use an index the way a prefix can, except `starts with`,
+which anchors at the front and therefore can. `contains` on a large collection is a scan; MongoDB's
+text index or Atlas Search is the answer for that, and neither is what this operator is.
+
+`regex` is the escape hatch and is passed through exactly as given, with nothing added — which is what
+makes `bson.Regex` the way to ask for flags, since the server rejects one beside an `$options` key:
+
+```go
+users.Where("name", "regex", "^a.*z$")                                  // {"$regex": "^a.*z$"}
+users.Where("name", "regex", bson.Regex{Pattern: "^a", Options: "i"})   // flags, on purpose
+```
+
+Never hand `regex` a value from outside the program. An unquoted pattern means whatever its
+metacharacters say — `"C++"` is a run of `C`s, so it finds `Cleo` — and one the server cannot compile,
+like `"C("`, is an error from the query rather than a search that found nothing.
 
 Field names are used exactly as given, so dotted paths reach into subdocuments:
 
@@ -801,6 +871,7 @@ users.Where("age", "bogus", 1).All(ctx)
 | Sentinel | Cause |
 |---|---|
 | `good.ErrBadOperator` | `Where` got an operator this package does not know |
+| `good.ErrBadPattern` | a string operator got a value that is not a string |
 | `good.ErrEmptyField` | a field name was blank or only spaces |
 | `good.ErrReservedField` | a field name began with `$` |
 | `good.ErrBadID` | `ID` got a string that is not a 24-character hex `ObjectID` |
@@ -827,11 +898,15 @@ Deliberately, and worth knowing before you adopt it:
 - **No cursor-paging API.** No `After()`, no opaque page token, no `{items, total, pages}` result type.
   Cursor paging is `Where("_id", ">", lastID).Sort("_id").Limit(n)` — the manual's own recipe, already
   expressible — and a total count is a second query this package will not hide from you.
-- **No count or aggregate builders.** Use the embedded driver with your built filter —
-  `users.CountDocuments(ctx, q.Filter())`, `users.Aggregate(ctx, pipeline)`. Updates and deletes do have
-  builders, because an update document is where the silent mistakes live; a count is already one call.
-- **No `$or`, `$not`, `$elemMatch`, `$regex`.** Write them as `bson.M` and pass them to a driver call,
-  or mix: `users.Find(ctx, bson.M{"$or": ...})` then `good.Decode`.
+- **No aggregate builder.** Use the embedded driver — `users.Aggregate(ctx, pipeline)`, with
+  `q.Filter()` as the `$match` stage if you built one. A pipeline is a data structure, and wrapping it
+  would be a second language for the one the manual already documents.
+- **No approximate count.** `Count` is the accurate one; `users.EstimatedDocumentCount(ctx)` on the
+  embedded collection is the O(1) reading, and it takes no filter because it cannot have one.
+- **No `$or`, `$not`, `$elemMatch`.** Write them as `bson.M` and pass them to a driver call, or mix:
+  `users.Find(ctx, bson.M{"$or": ...})` then `good.Decode`.
+- **No text-index or Atlas Search wrapper.** `contains` is a regular expression, not `$text`. When a
+  scan is too slow, that is an index decision and a different query language, both of which stay yours.
 - **No indexes, transactions or change streams.** Already on the embedded collection, unchanged.
 - **No schema, no migrations, no relations, no lazy loading, no identity map.** It is a query builder,
   not an ORM, and that is the ceiling by design.
