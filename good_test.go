@@ -879,6 +879,14 @@ func TestUnsortedPageReachesTheTerminalMethods(t *testing.T) {
 	if _, err := c.Query().Page(2, 20).One(ctx); !errors.Is(err, good.ErrUnsortedPage) {
 		t.Errorf("One: want ErrUnsortedPage, got %v", err)
 	}
+	if _, err := c.Query().Page(2, 20).Count(ctx); !errors.Is(err, good.ErrUnsortedPage) {
+		t.Errorf("Count: want ErrUnsortedPage, got %v", err)
+	}
+	// Exists ignores the paging and still reports it: the mistake is the Page
+	// call, and which terminal follows it does not change that.
+	if _, err := c.Query().Page(2, 20).Exists(ctx); !errors.Is(err, good.ErrUnsortedPage) {
+		t.Errorf("Exists: want ErrUnsortedPage, got %v", err)
+	}
 }
 
 func TestBuildErrorOutranksTheUnsortedPage(t *testing.T) {
@@ -903,6 +911,12 @@ func TestTerminalWithoutCollection(t *testing.T) {
 	if _, err := q().One(ctx); !errors.Is(err, good.ErrNoCollection) {
 		t.Errorf("One: want ErrNoCollection, got %v", err)
 	}
+	if _, err := q().Count(ctx); !errors.Is(err, good.ErrNoCollection) {
+		t.Errorf("Count: want ErrNoCollection, got %v", err)
+	}
+	if _, err := q().Exists(ctx); !errors.Is(err, good.ErrNoCollection) {
+		t.Errorf("Exists: want ErrNoCollection, got %v", err)
+	}
 
 	_, err := q().All(ctx)
 	msg := err.Error()
@@ -923,6 +937,21 @@ func TestTerminalReportsTheBuildError(t *testing.T) {
 	_, err := q().Where("age", "bogus", 1).All(context.Background())
 	if !errors.Is(err, good.ErrBadOperator) {
 		t.Fatalf("want ErrBadOperator, got %v", err)
+	}
+}
+
+func TestCountAndExistsReportZeroWithTheirError(t *testing.T) {
+	// A caller reading only the value must not read a failure as an answer:
+	// Exists in particular is one bit, and false is the safer of the two.
+	ctx := context.Background()
+
+	n, err := q().Where("age", "bogus", 1).Count(ctx)
+	if !errors.Is(err, good.ErrBadOperator) || n != 0 {
+		t.Errorf("Count: got (%d, %v)", n, err)
+	}
+	ok, err := q().Where("age", "bogus", 1).Exists(ctx)
+	if !errors.Is(err, good.ErrBadOperator) || ok {
+		t.Errorf("Exists: got (%t, %v)", ok, err)
 	}
 }
 

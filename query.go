@@ -2,6 +2,7 @@ package good
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -437,6 +438,101 @@ func (q *Query[T]) findOneOpts() *options.FindOneOptionsBuilder {
 // shapes reports whether anything was set that shapes the result.
 func (q *Query[T]) shapes() bool {
 	return len(q.sort) > 0 || len(q.proj) > 0 || q.skip > 0 || q.limit > 0
+}
+
+// ---------------------------------------------------------------------------
+// counting
+// ---------------------------------------------------------------------------
+
+// Count counts the matching documents, honouring [Query.Skip] and [Query.Limit]
+// so a count and the page it belongs to agree:
+//
+//	n, err := users.Where("status", "=", "active").Count(ctx)
+//
+// The total number of matches is therefore the count of a query with no paging
+// on it. Count before [Query.Page], or set both back to zero, which is the same
+// as never having called them:
+//
+//	total, err := q.Skip(0).Limit(0).Count(ctx)
+//
+// The sort is ignored, since the count command takes none and order cannot change
+// how many there are, and so is the projection, since what comes back is a number
+// rather than documents.
+//
+// This is the accurate count, including for an empty filter: the driver runs it
+// as an aggregation, so the server visits every match. The cheap approximation is
+// a different question and a different call — coll.EstimatedDocumentCount(ctx) on
+// the embedded collection, which reads collection metadata and takes no filter at
+// all.
+func (q *Query[T]) Count(
+	ctx context.Context,
+	opts ...options.Lister[options.CountOptions],
+) (int64, error) {
+	if err := q.check(); err != nil {
+		return 0, err
+	}
+	if mine := q.countOpts(); mine != nil {
+		opts = prepend(mine, opts)
+	}
+	return q.coll.CountDocuments(ctx, q.filter, opts...)
+}
+
+// countOpts returns this query's own count options, or nil when it has none to
+// set, as findOpts does for All.
+func (q *Query[T]) countOpts() *options.CountOptionsBuilder {
+	if q.skip == 0 && q.limit == 0 {
+		return nil
+	}
+	o := options.Count()
+	if q.skip > 0 {
+		o.SetSkip(q.skip)
+	}
+	if q.limit > 0 {
+		o.SetLimit(q.limit)
+	}
+	return o
+}
+
+// Exists reports whether anything matches at all. It asks for one document and
+// only its _id, so the server stops at the first hit:
+//
+//	taken, err := users.Where("email", "=", email).Exists(ctx)
+//
+// Counting instead — CountDocuments and then n > 0 — makes the server visit every
+// match to answer one bit.
+//
+// Unlike [Query.Count] it ignores the skip as well as the limit, so it answers
+// the same question on a paged query as on the query it was paged from. A bool
+// has nowhere to put "on this page": an Exists that honoured the skip would
+// answer false for page 5 of something with 50 matches, which reads as "no such
+// thing" in the guard clause it was written for. Ask a number for that instead —
+// Page(5, 20).Count(ctx) > 0. The sort is ignored too, and the query's own
+// projection: only _id comes back either way.
+//
+// mongo.ErrNoDocuments is the one error that becomes (false, nil). Every other
+// error is returned as it is, so a server that could not be reached is never
+// reported as "nothing matched".
+//
+// Driver options are applied after this method's own, so they win — which is how
+// a hint or a collation gets in, and also how a caller who does want the skip
+// puts it back with options.FindOne().SetSkip(n).
+func (q *Query[T]) Exists(
+	ctx context.Context,
+	opts ...options.Lister[options.FindOneOptions],
+) (bool, error) {
+	if err := q.check(); err != nil {
+		return false, err
+	}
+	mine := options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 1}})
+	err := q.coll.FindOne(ctx, q.filter, prepend(mine, opts)...).Err()
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, mongo.ErrNoDocuments):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 // ---------------------------------------------------------------------------

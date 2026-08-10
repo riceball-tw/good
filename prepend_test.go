@@ -123,6 +123,37 @@ func TestOnlyALimitStillSendsNothingToFindOne(t *testing.T) {
 	}
 }
 
+func TestCountTakesSkipAndLimit(t *testing.T) {
+	// CountOptions has both fields, so a count and the page it belongs to agree.
+	q := NewQuery[struct{}]().Sort("-age").Select("name").Page(2, 20)
+	got := apply(t, []options.Lister[options.CountOptions]{q.countOpts()})
+
+	if got.Skip == nil || *got.Skip != 20 {
+		t.Errorf("skip: got %v, want 20", got.Skip)
+	}
+	if got.Limit == nil || *got.Limit != 20 {
+		t.Errorf("limit: got %v, want 20", got.Limit)
+	}
+}
+
+func TestCountIgnoresTheSortAndTheProjection(t *testing.T) {
+	// The count command takes neither: order cannot change how many there are,
+	// and what comes back is a number rather than documents. So a query shaped
+	// only by those has nothing to say to CountDocuments.
+	q := NewQuery[struct{}]().Sort("-age").Select("name")
+	if got := q.countOpts(); got != nil {
+		t.Errorf("countOpts: want nil, got %#v", got)
+	}
+}
+
+func TestPagingBackToZeroCountsEveryMatch(t *testing.T) {
+	// Zero means "not set", which is how a paged query asks for the total.
+	q := NewQuery[struct{}]().Sort("_id").Page(2, 20).Skip(0).Limit(0)
+	if got := q.countOpts(); got != nil {
+		t.Errorf("countOpts: want nil, got %#v", got)
+	}
+}
+
 func TestPrependLetsTheCallerWin(t *testing.T) {
 	mine := options.Find().SetProjection(bson.D{{Key: "name", Value: 1}})
 	theirs := options.Find().SetProjection(bson.D{{Key: "email", Value: 1}})
