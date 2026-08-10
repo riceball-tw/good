@@ -17,6 +17,14 @@ var (
 	// documents.
 	ErrBadOperator = errors.New("unknown operator")
 
+	// ErrBadPattern means a string operator — contains, starts with, ends with
+	// or like — was given a value that is not a string. Formatting it instead
+	// would quote the result and search for it: a bson.M would be looked for as
+	// the literal "map[$gt:3]", a legal filter that runs and matches nothing.
+	// The raw "regex" operator is not checked, since a bson.Regex is a pattern
+	// too.
+	ErrBadPattern = errors.New("string operator needs a string")
+
 	// ErrEmptyField means a field name was blank. MongoDB accepts "" as a field
 	// name, so without this check the server would take the query and match
 	// nothing.

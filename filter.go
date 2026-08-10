@@ -3,6 +3,8 @@ package good
 import (
 	"fmt"
 	"maps"
+	"reflect"
+	"regexp"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -12,7 +14,8 @@ import (
 // key. Equality returns the value itself, so the filter reads the way you would
 // have written it by hand: {"status": "active"}, not {"status": {"$eq": ...}}.
 func cond(op string, value any) (any, error) {
-	switch strings.ToLower(strings.TrimSpace(op)) {
+	name := strings.ToLower(strings.TrimSpace(op))
+	switch name {
 	case "=", "==", "eq":
 		return value, nil
 	case "!=", "<>", "ne":
@@ -29,9 +32,96 @@ func cond(op string, value any) (any, error) {
 		return bson.M{"$in": value}, nil
 	case "nin", "not in":
 		return bson.M{"$nin": value}, nil
+	case "contains", "starts with", "startswith", "ends with", "endswith", "like":
+		return text(name, value)
+	case "regex":
+		// Raw and unmodified, down to the flags: this is the escape hatch the
+		// quoting operators are built on, so anything added here would be a
+		// pattern the caller did not write. See [Query.Where] for what that
+		// costs and how to add flags on purpose.
+		return bson.M{"$regex": value}, nil
 	default:
 		return nil, fmt.Errorf("%w %q", ErrBadOperator, op)
 	}
+}
+
+// text builds the operator document for one of the quoting string operators.
+// Every metacharacter in the pattern is a literal, and the match ignores case,
+// so the value can come straight from a search box.
+//
+// The pattern is built here rather than passed through because a search term is
+// the value most likely to arrive from outside the program: "C++" typed into a
+// box that reached $regex unquoted is a "missing argument" error from the server
+// at best, and a pattern that means something else at worst.
+func text(op string, value any) (any, error) {
+	p, err := pattern(value)
+	if err != nil {
+		return nil, err
+	}
+	switch op {
+	case "contains":
+		return insensitive(regexp.QuoteMeta(p)), nil
+	case "starts with", "startswith":
+		return insensitive("^" + regexp.QuoteMeta(p)), nil
+	case "ends with", "endswith":
+		return insensitive(regexp.QuoteMeta(p) + "$"), nil
+	default: // like
+		return insensitive(sqlLike(p)), nil
+	}
+}
+
+// insensitive is the operator document the quoting operators share: the pattern
+// they built, matched without regard to case. The two keys travel together, so
+// two of these on one field cannot share a field document and [merge] puts the
+// second under $and, as it does for any other repeated operator.
+func insensitive(re string) bson.M {
+	return bson.M{"$regex": re, "$options": "i"}
+}
+
+// pattern returns the text a quoting string operator matches on. A string is
+// used as it stands, including a named string type, since that is text too.
+//
+// Anything else is [ErrBadPattern] rather than the fmt.Sprint of itself. A
+// formatted value is quoted like any other pattern, so it becomes a legal filter
+// that runs and matches nothing: a bson.M handed to "contains" would be searched
+// for as the literal "map[$gt:3]". A number that really is meant as text is
+// fmt.Sprint at the call site, where the conversion is visible.
+//
+// This is the opposite of what [objectID] does with a non-string, and for the
+// same reason. There, another type is another kind of key, and using it as given
+// is the only thing it could mean. Here, another type is not a pattern at all.
+func pattern(v any) (string, error) {
+	if s, ok := v.(string); ok {
+		return s, nil
+	}
+	if rv := reflect.ValueOf(v); rv.IsValid() && rv.Kind() == reflect.String {
+		return rv.String(), nil
+	}
+	return "", fmt.Errorf("%w, got %T", ErrBadPattern, v)
+}
+
+// sqlLike translates an SQL LIKE pattern into an anchored regular expression,
+// quoting everything that is not a wildcard: % is any run of characters, _ is
+// any single one, and a regex metacharacter in the input is a literal.
+//
+// Anchoring is what makes the wildcards mean anything. Unanchored, "bob%" and
+// "bob" would both match "bobby", and the pattern would be a substring search
+// wearing LIKE syntax.
+func sqlLike(pattern string) string {
+	var sb strings.Builder
+	sb.WriteByte('^')
+	for _, r := range pattern {
+		switch r {
+		case '%':
+			sb.WriteString(".*")
+		case '_':
+			sb.WriteByte('.')
+		default:
+			sb.WriteString(regexp.QuoteMeta(string(r)))
+		}
+	}
+	sb.WriteByte('$')
+	return sb.String()
 }
 
 // objectID turns the value handed to Query.ID into the value that goes under

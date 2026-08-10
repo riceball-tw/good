@@ -103,6 +103,34 @@ func (q *Query[T]) check() error {
 // Operators: =, !=, >, >=, <, <=, in, nin. Case and surrounding spaces are
 // forgiven, and gt/gte/lt/lte/ne/eq work as words.
 //
+// For text there are contains, starts with, ends with, like and regex:
+//
+//	q.Where("name", "contains", "bo")      // {"$regex": "bo", "$options": "i"}
+//	q.Where("name", "starts with", "Ada")  // anchored with ^
+//	q.Where("email", "ends with", ".org")  // anchored with $
+//	q.Where("name", "like", "%bo_b%")      // % is any run, _ is any one
+//
+// The first four quote every regular-expression metacharacter in the value and
+// match without regard to case, so a search box can be handed to them as it
+// stands: contains(".*") looks for a full stop followed by an asterisk, not for
+// everything. They take a string — a named string type counts — and anything
+// else is [ErrBadPattern] rather than the fmt.Sprint of itself. An empty pattern
+// is not an error and is not "no condition": it matches every document whose
+// field is a string, which is a filter, so a blank search box is worth checking
+// for before one is built.
+//
+// Their price is that a quoted pattern cannot use an index the way a prefix can,
+// except for starts with, which anchors at the front and therefore can. contains
+// on a large collection is a scan; MongoDB's text index or Atlas Search is the
+// answer for that, and neither is what this operator is.
+//
+// regex is the escape hatch and is passed through exactly as given, with no
+// flags added, so bson.Regex{Pattern: p, Options: "i"} works and is how flags
+// get in. Never hand it a value from outside the program: an unquoted pattern
+// means whatever its metacharacters say, so "C++" is a run of Cs rather than a
+// language, and a term the server cannot compile is an error from the query
+// rather than a search that found nothing.
+//
 // An operator this package does not know is an error, not a fallback to
 // equality: a typo must not become a query that quietly matches the wrong
 // documents.

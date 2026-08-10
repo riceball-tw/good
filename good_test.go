@@ -134,6 +134,148 @@ func TestWhereOperators(t *testing.T) {
 	}
 }
 
+func TestStringOperators(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func() *good.Query[User]
+		want  bson.M
+	}{
+		{
+			"contains is unanchored, and case is ignored",
+			func() *good.Query[User] { return q().Where("name", "contains", "bo") },
+			bson.M{"name": bson.M{"$regex": "bo", "$options": "i"}},
+		},
+		{
+			"starts with anchors at the front",
+			func() *good.Query[User] { return q().Where("name", "starts with", "Ada") },
+			bson.M{"name": bson.M{"$regex": "^Ada", "$options": "i"}},
+		},
+		{
+			"startswith as one word",
+			func() *good.Query[User] { return q().Where("name", "startswith", "Ada") },
+			bson.M{"name": bson.M{"$regex": "^Ada", "$options": "i"}},
+		},
+		{
+			"ends with anchors at the back, and quotes the dot",
+			func() *good.Query[User] { return q().Where("email", "ends with", ".org") },
+			bson.M{"email": bson.M{"$regex": `\.org$`, "$options": "i"}},
+		},
+		{
+			"endswith as one word",
+			func() *good.Query[User] { return q().Where("email", "endswith", ".org") },
+			bson.M{"email": bson.M{"$regex": `\.org$`, "$options": "i"}},
+		},
+		{
+			"case and spaces are forgiven, as for every other operator",
+			func() *good.Query[User] { return q().Where("name", "  Starts With ", "Ada") },
+			bson.M{"name": bson.M{"$regex": "^Ada", "$options": "i"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			built := tt.build()
+			if err := built.Err(); err != nil {
+				t.Fatalf("unexpected build error: %v", err)
+			}
+			eq(t, built.Filter(), tt.want)
+		})
+	}
+}
+
+func TestStringOperatorsQuoteTheirPattern(t *testing.T) {
+	// The whole point of them: a search term is user input, and unquoted it is a
+	// program. ".*" is a full stop followed by an asterisk, not everything.
+	eq(t, q().Where("name", "contains", ".*").Filter(),
+		bson.M{"name": bson.M{"$regex": `\.\*`, "$options": "i"}})
+
+	// A pattern that would not even compile as a regex is an ordinary search.
+	eq(t, q().Where("name", "contains", "C++").Filter(),
+		bson.M{"name": bson.M{"$regex": `C\+\+`, "$options": "i"}})
+
+	// Including the anchors, which would otherwise fight the ones added here.
+	eq(t, q().Where("name", "starts with", "^a").Filter(),
+		bson.M{"name": bson.M{"$regex": `^\^a`, "$options": "i"}})
+}
+
+func TestLikeTranslatesOnlyItsOwnWildcards(t *testing.T) {
+	// % is any run, _ is any single character, and everything else is a literal:
+	// the b in "bo_b" stays a b.
+	eq(t, q().Where("name", "like", "%bo_b%").Filter(),
+		bson.M{"name": bson.M{"$regex": `^.*bo.b.*$`, "$options": "i"}})
+
+	// A regex metacharacter in a LIKE pattern is a literal too.
+	eq(t, q().Where("name", "like", "a.b").Filter(),
+		bson.M{"name": bson.M{"$regex": `^a\.b$`, "$options": "i"}})
+
+	// Anchored at both ends, so a pattern with no wildcards is an exact match
+	// rather than a substring search wearing LIKE syntax.
+	eq(t, q().Where("name", "like", "bob").Filter(),
+		bson.M{"name": bson.M{"$regex": `^bob$`, "$options": "i"}})
+}
+
+func TestRegexIsPassedThroughRaw(t *testing.T) {
+	// No $options key: the flags are the caller's, and adding "i" here would
+	// make the escape hatch a pattern the caller did not write.
+	eq(t, q().Where("name", "regex", "^a.*z$").Filter(),
+		bson.M{"name": bson.M{"$regex": "^a.*z$"}})
+
+	// Which is what makes bson.Regex work — the server rejects it beside an
+	// $options key.
+	re := bson.Regex{Pattern: "^a", Options: "i"}
+	eq(t, q().Where("name", "regex", re).Filter(), bson.M{"name": bson.M{"$regex": re}})
+}
+
+func TestStringOperatorsNeedAString(t *testing.T) {
+	// Formatting the value instead would quote the result and search for it:
+	// a legal filter that runs and matches nothing.
+	for _, op := range []string{"contains", "starts with", "ends with", "like"} {
+		built := q().Where("name", op, bson.M{"$gt": 3})
+		if !errors.Is(built.Err(), good.ErrBadPattern) {
+			t.Errorf("%s: want ErrBadPattern, got %v", op, built.Err())
+		}
+		eq(t, built.Filter(), bson.M{})
+	}
+
+	// The message names the offending call and the type that was handed to it.
+	msg := q().Where("name", "contains", 42).Err().Error()
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name repeated: %q", msg)
+	}
+	if !strings.Contains(msg, `"contains"`) || !strings.Contains(msg, "int") {
+		t.Errorf("message should name the operator and the type: %q", msg)
+	}
+
+	// A named string type is text, so it is a pattern.
+	type Email string
+	eq(t, q().Where("email", "contains", Email("@example.com")).Filter(),
+		bson.M{"email": bson.M{"$regex": `@example\.com`, "$options": "i"}})
+
+	// regex is not checked, since a bson.Regex is a pattern too.
+	if err := q().Where("name", "regex", bson.Regex{Pattern: "^a"}).Err(); err != nil {
+		t.Errorf("regex: unexpected error %v", err)
+	}
+}
+
+func TestEmptyPatternIsAConditionRatherThanNone(t *testing.T) {
+	// Every string contains the empty string, so this matches every document
+	// whose field is a string — documented, because a blank search box is how
+	// it happens.
+	eq(t, q().Where("name", "contains", "").Filter(),
+		bson.M{"name": bson.M{"$regex": "", "$options": "i"}})
+}
+
+func TestTwoStringConditionsOnOneFieldBothSurvive(t *testing.T) {
+	// $regex and $options travel together, so the second cannot share the field
+	// document and merge puts it under $and. Dropping one would read as a
+	// working query returning the wrong rows.
+	built := q().Where("name", "starts with", "a").Where("name", "ends with", "z")
+	eq(t, built.Filter(), bson.M{
+		"name": bson.M{"$regex": "^a", "$options": "i"},
+		"$and": []any{bson.M{"name": bson.M{"$regex": "z$", "$options": "i"}}},
+	})
+}
+
 func TestQueryStartsWithAnEmptyFilter(t *testing.T) {
 	// Documented as "matches every document"; the server's reading of an empty
 	// filter is pinned by TestIntegrationEmptyFilterMatchesEveryDocument.
