@@ -179,6 +179,68 @@ func ExampleQuery_Where_operators() {
 	// Output: {"age":{"$gte":18},"role":{"$nin":["banned"]},"status":{"$ne":"deleted"},"tags":{"$in":["admin","ops"]}}
 }
 
+// The string operators quote every regular-expression metacharacter in the
+// value, so a search term can be handed to them exactly as it was typed.
+func ExampleQuery_Where_contains() {
+	q := good.NewQuery[User]().Where("name", "contains", "C++")
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"name":{"$options":"i","$regex":"C\\+\\+"}}
+}
+
+// starts with and ends with are the same quoting, anchored. The anchor is what
+// lets starts with use an index, which contains cannot.
+func ExampleQuery_Where_startsWith() {
+	q := good.NewQuery[User]().Where("name", "starts with", "Ada")
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"name":{"$options":"i","$regex":"^Ada"}}
+}
+
+// like takes an SQL LIKE pattern: % is any run of characters, _ is any single
+// one, and everything else — including a regex metacharacter — is a literal.
+// It is anchored at both ends, so a pattern with no wildcards is an exact match.
+func ExampleQuery_Where_like() {
+	q := good.NewQuery[User]().Where("name", "like", "%bo_b%")
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"name":{"$options":"i","$regex":"^.*bo.b.*$"}}
+}
+
+// regex is the escape hatch: passed through as given, with no flags added, so
+// the pattern is only ever the one that was written. Never hand it a value from
+// outside the program.
+func ExampleQuery_Where_regex() {
+	q := good.NewQuery[User]().Where("name", "regex", "^a.*z$")
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"name":{"$regex":"^a.*z$"}}
+}
+
+// Nothing is added, which is what makes bson.Regex the way to ask for flags:
+// the server rejects one beside an $options key.
+func ExampleQuery_Where_regexFlags() {
+	q := good.NewQuery[User]().
+		Where("name", "regex", bson.Regex{Pattern: "^a", Options: "i"})
+
+	cond := q.Filter()["name"].(bson.M)
+	fmt.Printf("%#v, keys: %d\n", cond["$regex"], len(cond))
+	// Output: bson.Regex{Pattern:"^a", Options:"i"}, keys: 1
+}
+
+// A value that is not a string is refused rather than formatted: the fmt.Sprint
+// of a bson.M would be quoted and searched for as the literal "map[$gt:3]",
+// which is a filter that runs and matches nothing.
+func ExampleQuery_Where_badPattern() {
+	q := good.NewQuery[User]().Where("age", "contains", 3)
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrBadPattern))
+	// Output:
+	// good: Where("age", "contains"): string operator needs a string, got int
+	// true
+}
+
 // A blank field name is an error rather than a query the server would accept
 // and match nothing with.
 func ExampleQuery_Where_emptyField() {

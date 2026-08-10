@@ -541,6 +541,160 @@ func TestIntegrationNativeDriverStillWorks(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// string matching
+// ---------------------------------------------------------------------------
+
+// seedText adds the names the quoting operators are interesting on: one with
+// regex metacharacters in it, and one that differs only by case.
+func seedText(t *testing.T, c good.Collection[User]) {
+	t.Helper()
+	_, err := c.InsertAll(context.Background(), []User{
+		{Name: "C++ programmer", Email: "cpp@example.org"},
+		{Name: "ada lovelace", Email: "ada@example.net"},
+	})
+	if err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+}
+
+func TestIntegrationStringOperators(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+	seedText(t, c)
+
+	cases := []struct {
+		op, pattern string
+		want        []string
+	}{
+		// Unanchored and case-insensitive: Ada and ada lovelace both match.
+		{"contains", "ad", []string{"Ada", "ada lovelace"}},
+		{"starts with", "ada", []string{"Ada", "ada lovelace"}},
+		{"ends with", "lace", []string{"ada lovelace"}},
+		{"like", "%love%", []string{"ada lovelace"}},
+		{"like", "ada", []string{"Ada"}},                // anchored, so an exact match
+		{"like", "_da", []string{"Ada"}},                // _ is exactly one character
+		{"contains", "C++", []string{"C++ programmer"}}, // quoted, so it is a search
+	}
+
+	for _, tt := range cases {
+		got, err := c.Where("name", tt.op, tt.pattern).Sort("name").All(ctx)
+		if err != nil {
+			t.Fatalf("%s %q: %v", tt.op, tt.pattern, err)
+		}
+		eq(t, names(got), tt.want)
+	}
+}
+
+func TestIntegrationQuotedPatternIsNotAProgram(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+	seedText(t, c)
+
+	// Unquoted, ".*" matches every name. Quoted, it is a full stop followed by
+	// an asterisk, and nothing here has one.
+	n, err := c.Where("name", "contains", ".*").Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("got %d matches, want 0", n)
+	}
+
+	// The same term through the raw operator is a program the caller did not
+	// mean to write: "C++" is a possessive run of Cs, which the server accepts
+	// and which also finds Cleo. Legal, run, wrong rows — the failure this
+	// package refuses everywhere else.
+	got, err := c.Where("name", "regex", "C++").Sort("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"C++ programmer", "Cleo"})
+
+	quoted, err := c.Where("name", "contains", "C++").Sort("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(quoted), []string{"C++ programmer"})
+
+	// And a term the server will not compile at all is an error from the query
+	// rather than a search: an unbalanced bracket is what a user types.
+	if _, err := c.Where("name", "regex", "C(").All(ctx); err == nil {
+		t.Error(`raw regex: want the server's error for "C(", got none`)
+	}
+	if _, err := c.Where("name", "contains", "C(").All(ctx); err != nil {
+		t.Errorf("contains: quoted, it is a search, not a pattern: %v", err)
+	}
+}
+
+func TestIntegrationRegexKeepsTheCallersFlags(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+	seedText(t, c)
+
+	// No "i" is added, so a raw pattern is case-sensitive: only the lowercase
+	// name matches.
+	got, err := c.Where("name", "regex", "^ada").Sort("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"ada lovelace"})
+
+	// Flags go in as a bson.Regex, which the server accepts only because this
+	// package adds no $options key beside it.
+	got, err = c.Where("name", "regex", bson.Regex{Pattern: "^ada", Options: "i"}).
+		Sort("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Ada", "ada lovelace"})
+}
+
+func TestIntegrationTwoStringConditionsOnOneField(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+	seedText(t, c)
+
+	// The second goes under $and rather than overwriting the first, and the
+	// server applies both.
+	got, err := c.Where("name", "starts with", "a").Where("name", "ends with", "lace").
+		Sort("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"ada lovelace"})
+}
+
+func TestIntegrationEmptyPatternMatchesEveryStringField(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Documented rather than refused: every string contains the empty string,
+	// so a blank search box is a filter that matches the lot.
+	n, err := c.Where("name", "contains", "").Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Errorf("got %d, want 3", n)
+	}
+
+	// But it is still a condition on the field: a document whose field is not a
+	// string does not match it. tags is an array on two of the three.
+	n, err = c.Where("tags", "contains", "").Count(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Errorf("tags: got %d, want 2", n)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // counting
 // ---------------------------------------------------------------------------
 
