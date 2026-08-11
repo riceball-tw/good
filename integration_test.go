@@ -1137,3 +1137,224 @@ func TestIntegrationEmptyingACollectionGoesThroughTheDriver(t *testing.T) {
 	}
 	eq(t, left, []User{})
 }
+
+// ---------------------------------------------------------------------------
+// composition
+// ---------------------------------------------------------------------------
+
+func TestIntegrationArrayAndMetaOperators(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	for _, tt := range []struct {
+		field, op string
+		value     any
+		want      []string
+	}{
+		{"tags", "all", []string{"go", "db"}, []string{"Cleo"}},
+		{"tags", "size", 1, []string{"Ada"}},
+		{"tags", "exists", true, []string{"Ada", "Cleo"}},
+		{"tags", "exists", false, []string{"Bob"}}, // Bob's slice is omitempty
+		{"age", "type", "int", []string{"Ada", "Bob", "Cleo"}},
+		{"age", "mod", []int{2, 0}, []string{"Ada", "Cleo"}}, // 36 and 42 are even
+		{"tags", "elemMatch", bson.M{"$eq": "db"}, []string{"Cleo"}},
+	} {
+		got, err := c.Where(tt.field, tt.op, tt.value).Sort("name").All(ctx)
+		if err != nil {
+			t.Fatalf("%s %s: %v", tt.field, tt.op, err)
+		}
+		eq(t, names(got), tt.want)
+	}
+}
+
+func TestIntegrationExistsTruthinessIsWhyTheBoolIsRequired(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// What ErrBadExists is for. MongoDB reads the value of $exists for
+	// truthiness, in BSON terms rather than Go or JavaScript ones, so the string
+	// "false" and the empty string both mean "has the field".
+	for _, v := range []any{"false", "", 1} {
+		cur, err := c.Find(ctx, bson.M{"tags": bson.M{"$exists": v}})
+		got, err := good.Decode[User](ctx, cur, err)
+		if err != nil {
+			t.Fatalf("$exists %#v: %v", v, err)
+		}
+		if len(got) != 2 {
+			t.Errorf("$exists %#v: got %v, want the two documents that have tags", v, names(got))
+		}
+	}
+
+	// The operator answers the question that was asked instead.
+	got, err := c.Where("tags", "exists", false).All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Bob"})
+}
+
+func TestIntegrationDollarPassthroughRunsOnTheServer(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	got, err := c.Where("age", "$not", bson.M{"$gt": 18}).All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Bob"})
+
+	// Two passthrough operators on one field share the field document, which is
+	// what the operators that must travel together need.
+	got, err = c.Where("age", "$gt", 18).Where("age", "$lt", 40).All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Ada"})
+}
+
+func TestIntegrationAMisspeltDollarOperatorIsTheServersError(t *testing.T) {
+	// The trade the sigil makes: a word is checked in the chain, a $-name is not
+	// checked at all, so its typo comes back from mongo:8 as
+	// "unknown operator: $gtee".
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	_, err := c.Where("age", "$gtee", 18).All(ctx)
+	if err == nil {
+		t.Fatal("want the server's rejection, got nil")
+	}
+	t.Logf("server says: %v", err)
+}
+
+func TestIntegrationOrRunsAndBothOrsAreInForce(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	got, err := c.Query().Or(
+		bson.M{"name": "Ada"},
+		bson.M{"name": "Bob"},
+	).Sort("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Ada", "Bob"})
+
+	// (Ada or Bob) and (Ada or Cleo) is Ada. The second Or is under $and, and the
+	// server applies both — an overwriting Or would answer Ada and Cleo.
+	got, err = c.Query().
+		Or(bson.M{"name": "Ada"}, bson.M{"name": "Bob"}).
+		Or(bson.M{"name": "Ada"}, bson.M{"name": "Cleo"}).
+		Sort("name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Ada"})
+}
+
+func TestIntegrationAnEmptyOrIsRefusedForAReason(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// Hand-written, the two shapes ErrEmptyOr refuses. An empty branch list is a
+	// server error; a branch of {} quietly returns the whole collection, and it
+	// would pass the empty-filter check a write terminal makes.
+	if _, err := c.Find(ctx, bson.M{"$or": []any{}}); err == nil {
+		t.Error("want the server's rejection of an empty $or, got nil")
+	} else {
+		t.Logf("server says: %v", err)
+	}
+
+	cur, err := c.Find(ctx, bson.M{"$or": []any{bson.M{}}})
+	got, err := good.Decode[User](ctx, cur, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Errorf("an empty branch matched %d of 3", len(got))
+	}
+}
+
+func TestIntegrationRawBranchesAllSurviveALaterCollision(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// A bson.A read as one opaque branch would build {"$and": [[...]]}, which the
+	// server rejects. Every branch has to arrive as a branch, and every condition
+	// has to be applied: Ada alone is over 18, under 40 and tagged go.
+	got, err := c.Query().
+		Raw(bson.M{"$and": bson.A{bson.M{"tags": "go"}}}).
+		Where("age", ">", 18).
+		Where("age", "<", 40).
+		All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Ada"})
+}
+
+func TestIntegrationNestedAndRuns(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+	seed(t, c)
+
+	// An $and handed to a query that already has one is nested rather than
+	// flattened, on the grounds that AND inside AND means the same thing. This is
+	// the server agreeing.
+	got, err := c.Query().
+		Where("age", ">", 18).
+		Where("age", ">", 21).
+		Raw(bson.M{"$and": bson.A{bson.M{"tags": "db"}}}).
+		All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, names(got), []string{"Cleo"})
+}
+
+func TestIntegrationCompoundCursorPageWalksEveryDocumentOnce(t *testing.T) {
+	ctx := context.Background()
+	c := users(t)
+
+	// Ages repeat, so age alone cannot be a cursor: a page boundary inside a run
+	// of ties would either repeat a document or skip one. _id breaks the tie, and
+	// the two cases — a smaller age, or the same age and a bigger id — are what
+	// Or is for.
+	if _, err := c.InsertAll(ctx, []User{
+		{Name: "Ada", Age: 30}, {Name: "Bob", Age: 30},
+		{Name: "Cleo", Age: 20}, {Name: "Dan", Age: 40},
+		{Name: "Eve", Age: 40},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var walked []string
+	var last *User
+	for {
+		q := c.Query().Sort("-age", "_id").Limit(2)
+		if last != nil {
+			q = q.Or(
+				bson.M{"age": bson.M{"$lt": last.Age}},
+				bson.M{"age": last.Age, "_id": bson.M{"$gt": last.ID}},
+			)
+		}
+		page, err := q.All(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		walked = append(walked, names(page)...)
+		last = &page[len(page)-1]
+	}
+
+	// Descending by age, ties in insertion order, every document exactly once.
+	eq(t, walked, []string{"Dan", "Eve", "Ada", "Bob", "Cleo"})
+}

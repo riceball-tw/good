@@ -105,6 +105,45 @@ func TestWhereOperators(t *testing.T) {
 			bson.M{"role": bson.M{"$nin": []string{"banned"}}},
 		},
 		{
+			"all",
+			func() *good.Query[User] { return q().Where("tags", "all", []string{"go", "db"}) },
+			bson.M{"tags": bson.M{"$all": []string{"go", "db"}}},
+		},
+		{
+			"size",
+			func() *good.Query[User] { return q().Where("tags", "size", 2) },
+			bson.M{"tags": bson.M{"$size": 2}},
+		},
+		{
+			"exists",
+			func() *good.Query[User] { return q().Where("email", "exists", false) },
+			bson.M{"email": bson.M{"$exists": false}},
+		},
+		{
+			"type",
+			func() *good.Query[User] { return q().Where("age", "type", "int") },
+			bson.M{"age": bson.M{"$type": "int"}},
+		},
+		{
+			"mod",
+			func() *good.Query[User] { return q().Where("age", "mod", []int{4, 0}) },
+			bson.M{"age": bson.M{"$mod": []int{4, 0}}},
+		},
+		{
+			"elemMatch, with the server's own spelling supplied",
+			func() *good.Query[User] {
+				return q().Where("scores", "elemMatch", bson.M{"$gt": 80})
+			},
+			bson.M{"scores": bson.M{"$elemMatch": bson.M{"$gt": 80}}},
+		},
+		{
+			"elem match, spelled as two words",
+			func() *good.Query[User] {
+				return q().Where("scores", "elem match", bson.M{"$gt": 80})
+			},
+			bson.M{"scores": bson.M{"$elemMatch": bson.M{"$gt": 80}}},
+		},
+		{
 			"case and surrounding spaces are forgiven",
 			func() *good.Query[User] { return q().Where("age", "  GTE ", 18) },
 			bson.M{"age": bson.M{"$gte": 18}},
@@ -543,6 +582,268 @@ func TestEqualityToADocumentIsNotMergedInto(t *testing.T) {
 	eq(t, built.Filter(), bson.M{
 		"pref": bson.M{"theme": "dark"},
 		"$and": []any{bson.M{"pref": bson.M{"$ne": nil}}},
+	})
+}
+
+// ---------------------------------------------------------------------------
+// composition
+// ---------------------------------------------------------------------------
+
+func TestDollarOperatorPassesThrough(t *testing.T) {
+	// An operator this package has no word for still works.
+	eq(t, q().Where("loc", "$near", bson.M{"$geometry": 1}).Filter(),
+		bson.M{"loc": bson.M{"$near": bson.M{"$geometry": 1}}})
+
+	// The case is kept: the server's names are camelCase and it rejects
+	// "$elemmatch" as unknown, so lowering the name here would break the hatch.
+	eq(t, q().Where("scores", "$elemMatch", bson.M{"$gt": 80}).Filter(),
+		bson.M{"scores": bson.M{"$elemMatch": bson.M{"$gt": 80}}})
+
+	// Surrounding spaces are forgiven, as they are for a word.
+	eq(t, q().Where("loc", " $near ", 1).Filter(), bson.M{"loc": bson.M{"$near": 1}})
+
+	// The sigil says "mine to get right", so a typo in one is not a build error;
+	// it reaches the server, which answers "unknown operator: $gtee".
+	built := q().Where("age", "$gtee", 1)
+	if err := built.Err(); err != nil {
+		t.Fatalf("a $-name is not checked: %v", err)
+	}
+	eq(t, built.Filter(), bson.M{"age": bson.M{"$gtee": 1}})
+
+	// Passed through means passed through: $eq is not collapsed to a bare value
+	// the way the "=" operator is.
+	eq(t, q().Where("status", "$eq", "active").Filter(),
+		bson.M{"status": bson.M{"$eq": "active"}})
+}
+
+func TestPassthroughMergesLikeAnyOtherOperatorDocument(t *testing.T) {
+	// Which is what makes the two-key operators that must share a field document
+	// expressible one Where at a time.
+	eq(t, q().Where("loc", "$near", 1).Where("loc", "$maxDistance", 500).Filter(),
+		bson.M{"loc": bson.M{"$near": 1, "$maxDistance": 500}})
+}
+
+func TestExistsNeedsABool(t *testing.T) {
+	// MongoDB reads any other value for truthiness and says nothing, so an
+	// unparsed "false" from a query string matches the documents that do have
+	// the field — the opposite of what was asked for.
+	built := q().Where("email", "exists", "false")
+	if !errors.Is(built.Err(), good.ErrBadExists) {
+		t.Fatalf("want ErrBadExists, got %v", built.Err())
+	}
+	eq(t, built.Filter(), bson.M{})
+
+	msg := built.Err().Error()
+	if strings.Count(msg, "good: ") != 1 {
+		t.Errorf("package name repeated: %q", msg)
+	}
+	if !strings.Contains(msg, `"exists"`) || !strings.Contains(msg, "string") {
+		t.Errorf("message should name the operator and the type: %q", msg)
+	}
+
+	// A named bool type is a bool, as a named string type is a pattern.
+	type Flag bool
+	eq(t, q().Where("email", "exists", Flag(true)).Filter(),
+		bson.M{"email": bson.M{"$exists": true}})
+
+	// The truthiness rule is still available, spelled out.
+	eq(t, q().Where("email", "$exists", 1).Filter(),
+		bson.M{"email": bson.M{"$exists": 1}})
+}
+
+func TestRawMergesRatherThanReplaces(t *testing.T) {
+	// A hand-written condition on a field the query already has one on shares the
+	// operator document, exactly as a second Where would.
+	eq(t, q().Where("age", ">=", 18).Raw(bson.M{"age": bson.M{"$lt": 65}}).Filter(),
+		bson.M{"age": bson.M{"$gte": 18, "$lt": 65}})
+
+	// And when they cannot share, the newcomer goes to $and rather than over the
+	// top of what is there.
+	eq(t, q().Where("age", ">=", 18).Raw(bson.M{"age": bson.M{"$gte": 21}}).Filter(),
+		bson.M{
+			"age":  bson.M{"$gte": 18},
+			"$and": []any{bson.M{"age": bson.M{"$gte": 21}}},
+		})
+
+	// A top-level operator is a key like any other.
+	eq(t, q().Where("status", "=", "active").
+		Raw(bson.M{"$nor": []any{bson.M{"role": "admin"}}}).Filter(),
+		bson.M{"status": "active", "$nor": []any{bson.M{"role": "admin"}}})
+
+	// An empty filter adds nothing and is not an error.
+	eq(t, q().Where("age", ">", 1).Raw(bson.M{}).Filter(), bson.M{"age": bson.M{"$gt": 1}})
+	eq(t, q().Raw(nil).Filter(), bson.M{})
+}
+
+func TestRawIsUnchecked(t *testing.T) {
+	// The names Where refuses are the caller's to write here — that is what makes
+	// it the escape hatch rather than a second Where.
+	built := q().Raw(bson.M{"$expr": bson.M{"$gt": []any{"$spent", "$budget"}}, "": 1})
+	if err := built.Err(); err != nil {
+		t.Fatalf("Raw checks nothing: %v", err)
+	}
+	eq(t, built.Filter(), bson.M{"$expr": bson.M{"$gt": []any{"$spent", "$budget"}}, "": 1})
+}
+
+func TestRawMergesKeysInSortedOrder(t *testing.T) {
+	// Two keys that both fall to $and land there in the order they are named, not
+	// in Go's map order — which differs from run to run, so an unsorted Raw could
+	// not be asserted on and no two log lines would agree.
+	want := bson.M{
+		"a":    1,
+		"b":    2,
+		"$and": []any{bson.M{"a": 9}, bson.M{"b": 9}},
+	}
+	for range 20 {
+		built := q().
+			Where("a", "=", 1).
+			Where("b", "=", 2).
+			Raw(bson.M{"b": 9, "a": 9})
+		eq(t, built.Filter(), want)
+	}
+}
+
+func TestOrJoinsBranchesAndTheRestWithAnd(t *testing.T) {
+	built := q().Where("status", "=", "active").Or(
+		bson.M{"role": "admin"},
+		bson.M{"role": "owner"},
+	)
+	eq(t, built.Filter(), bson.M{
+		"status": "active",
+		"$or":    []any{bson.M{"role": "admin"}, bson.M{"role": "owner"}},
+	})
+}
+
+// Or twice must mean (A or B) and (C or D). It works because $or cannot be
+// merged into itself, so merge puts the second under $and — which is why this
+// test names the behaviour: a change to merge must not quietly turn two Ors into
+// one.
+func TestDoubleOrComposesRatherThanOverwriting(t *testing.T) {
+	built := q().
+		Or(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
+		Or(bson.M{"region": "eu"}, bson.M{"region": "us"})
+
+	eq(t, built.Filter(), bson.M{
+		"$or": []any{bson.M{"role": "admin"}, bson.M{"role": "owner"}},
+		"$and": []any{bson.M{"$or": []any{
+			bson.M{"region": "eu"},
+			bson.M{"region": "us"},
+		}}},
+	})
+}
+
+func TestOrNeedsABranchWithAConditionInIt(t *testing.T) {
+	// An empty branch list is a server error; an empty branch matches every
+	// document. Both are a list built from a request that carried nothing.
+	for _, tt := range []struct {
+		name string
+		or   []bson.M
+	}{
+		{"no branches at all", nil},
+		{"an empty branch", []bson.M{{}}},
+		{"an empty branch among real ones", []bson.M{{"role": "admin"}, {}}},
+		{"a nil branch", []bson.M{nil}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			built := q().Where("status", "=", "active").Or(tt.or...)
+			if !errors.Is(built.Err(), good.ErrEmptyOr) {
+				t.Fatalf("want ErrEmptyOr, got %v", built.Err())
+			}
+			// Nothing was added, so the filter is what it was before the call.
+			eq(t, built.Filter(), bson.M{"status": "active"})
+		})
+	}
+
+	// The message names the branch, as Page names its arguments.
+	msg := q().Or(bson.M{"role": "admin"}, bson.M{}).Err().Error()
+	if !strings.Contains(msg, "branch 2") {
+		t.Errorf("message should name the branch: %q", msg)
+	}
+}
+
+func TestOrBranchesAreNotChecked(t *testing.T) {
+	// A branch is Raw's hatch one branch at a time, so another query's filter is
+	// a branch and nothing inside one is refused.
+	other := q().Where("age", ">", 18).Filter()
+	built := q().Or(other, bson.M{"$expr": 1})
+	if err := built.Err(); err != nil {
+		t.Fatalf("branches are not checked: %v", err)
+	}
+	eq(t, built.Filter(), bson.M{"$or": []any{
+		bson.M{"age": bson.M{"$gt": 18}},
+		bson.M{"$expr": 1},
+	}})
+}
+
+func TestAnAndFromRawKeepsEveryBranchWhenSomethingLaterCollides(t *testing.T) {
+	// merge writes $and as []any, but Raw lets any shape in, and bson.A is a
+	// named type that a case []any would not catch. Read as one opaque branch it
+	// would build {"$and": [[...]]}, which the server rejects.
+	for _, tt := range []struct {
+		name string
+		and  any
+	}{
+		{"bson.A", bson.A{bson.M{"a": 1}}},
+		{"[]bson.M", []bson.M{{"a": 1}}},
+		{"[]any", []any{bson.M{"a": 1}}},
+		{"a value that is not a slice at all", bson.M{"a": 1}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			built := q().
+				Raw(bson.M{"$and": tt.and}).
+				Where("age", ">", 18).
+				Where("age", ">", 21) // collides, so it needs the $and
+			eq(t, built.Filter(), bson.M{
+				"age":  bson.M{"$gt": 18},
+				"$and": []any{bson.M{"a": 1}, bson.M{"age": bson.M{"$gt": 21}}},
+			})
+		})
+	}
+}
+
+func TestAnAndFromRawIsKeptAsWrittenUntilItIsAppendedTo(t *testing.T) {
+	// Nothing is rewritten for its own sake: the shape the caller passed is the
+	// shape the filter carries until a later condition has to go in beside it.
+	given := bson.A{bson.M{"a": 1}}
+	eq(t, q().Raw(bson.M{"$and": given}).Filter(), bson.M{"$and": given})
+}
+
+func TestAppendingToAndDoesNotWriteIntoTheCallersArray(t *testing.T) {
+	// A caller's slice with room to spare is still the caller's: appending into
+	// it would put a branch of this query in an array they still hold, and their
+	// next append would silently change the filter.
+	branches := make([]any, 1, 4)
+	branches[0] = bson.M{"a": 1}
+
+	built := q().
+		Raw(bson.M{"$and": branches}).
+		Where("age", ">", 18).
+		Where("age", ">", 21)
+
+	if tail := branches[:cap(branches)][1]; tail != nil {
+		t.Errorf("wrote into the caller's array: %#v", tail)
+	}
+	eq(t, built.Filter(), bson.M{
+		"age":  bson.M{"$gt": 18},
+		"$and": []any{bson.M{"a": 1}, bson.M{"age": bson.M{"$gt": 21}}},
+	})
+}
+
+func TestAnAndFromRawIsNestedWhenTheQueryAlreadyHasOne(t *testing.T) {
+	// AND inside AND means the same thing, so this is left as it reads rather
+	// than flattened — and TestIntegrationNestedAndRuns pins that the server
+	// takes it.
+	built := q().
+		Where("age", ">", 18).
+		Where("age", ">", 21).
+		Raw(bson.M{"$and": bson.A{bson.M{"a": 1}}})
+
+	eq(t, built.Filter(), bson.M{
+		"age": bson.M{"$gt": 18},
+		"$and": []any{
+			bson.M{"age": bson.M{"$gt": 21}},
+			bson.M{"$and": bson.A{bson.M{"a": 1}}},
+		},
 	})
 }
 

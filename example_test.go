@@ -241,6 +241,43 @@ func ExampleQuery_Where_badPattern() {
 	// true
 }
 
+// The array and meta operators: all, size, exists, type, mod and elemMatch.
+func ExampleQuery_Where_arrays() {
+	q := good.NewQuery[User]().
+		Where("tags", "all", []string{"go", "db"}).
+		Where("tags", "size", 2).
+		Where("email", "exists", false)
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"email":{"$exists":false},"tags":{"$all":["go","db"],"$size":2}}
+}
+
+// exists takes a bool and nothing else. MongoDB reads any other value for
+// truthiness without complaint, so an unparsed "false" from a query string would
+// match the documents that do have the field — the opposite of the question.
+func ExampleQuery_Where_badExists() {
+	q := good.NewQuery[User]().Where("email", "exists", "false")
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrBadExists))
+	// Output:
+	// good: Where("email", "exists"): "exists" needs true or false, got string
+	// true
+}
+
+// An operator beginning with "$" is passed to the server as spelled, so one this
+// package has no word for still works. It is not checked, and it keeps its case,
+// because the server's names are camelCase and it rejects the rest.
+func ExampleQuery_Where_passthrough() {
+	q := good.NewQuery[User]().
+		Where("age", "$not", bson.M{"$gt": 5}).
+		Where("loc", "$near", 1).
+		Where("loc", "$maxDistance", 500) // shares the field document
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"age":{"$not":{"$gt":5}},"loc":{"$maxDistance":500,"$near":1}}
+}
+
 // A blank field name is an error rather than a query the server would accept
 // and match nothing with.
 func ExampleQuery_Where_emptyField() {
@@ -281,6 +318,81 @@ func ExampleQuery_ID_badID() {
 	fmt.Println(errors.Is(q.Err(), good.ErrBadID))
 	// Output:
 	// good: ID("user-42"): not a 24-character hex ObjectID; for a string _id use Where("_id", "=", id)
+	// true
+}
+
+// Raw joins a hand-written filter with AND. Nothing in it is checked, which is
+// what makes it the escape hatch: a top-level operator, a geospatial query, or a
+// filter you already have.
+func ExampleQuery_Raw() {
+	q := good.NewQuery[User]().
+		Where("status", "=", "active").
+		Raw(bson.M{"$expr": bson.M{"$gt": []any{"$spent", "$budget"}}})
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$expr":{"$gt":["$spent","$budget"]},"status":"active"}
+}
+
+// Each key is merged the way Where's are, so a field that already has a
+// condition keeps both rather than losing one.
+func ExampleQuery_Raw_merges() {
+	q := good.NewQuery[User]().
+		Where("age", ">=", 18).
+		Raw(bson.M{"age": bson.M{"$lt": 65}})
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"age":{"$gte":18,"$lt":65}}
+}
+
+// Or matches any one of the given filters, joined to the rest with AND.
+func ExampleQuery_Or() {
+	q := good.NewQuery[User]().
+		Where("status", "=", "active").
+		Or(bson.M{"role": "admin"}, bson.M{"role": "owner"})
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$or":[{"role":"admin"},{"role":"owner"}],"status":"active"}
+}
+
+// Called twice it composes rather than overwriting: the second $or goes under
+// $and, so the query means (admin or owner) and (eu or us).
+func ExampleQuery_Or_twice() {
+	q := good.NewQuery[User]().
+		Or(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
+		Or(bson.M{"region": "eu"}, bson.M{"region": "us"})
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$and":[{"$or":[{"region":"eu"},{"region":"us"}]}],"$or":[{"role":"admin"},{"role":"owner"}]}
+}
+
+// A compound cursor page: the sort key is not unique, so _id breaks the tie and
+// the two cases have to be an OR. Single-key cursor paging needs no Or —
+// Where("_id", ">", last).Sort("_id").Limit(n) is the whole recipe.
+func ExampleQuery_Or_cursorPage() {
+	lastAt, lastID := "2026-08-01", "507f1f77bcf86cd799439011"
+
+	q := good.NewQuery[User]().
+		Or(
+			bson.M{"created_at": bson.M{"$lt": lastAt}},
+			bson.M{"created_at": lastAt, "_id": bson.M{"$gt": lastID}},
+		).
+		Sort("-created_at", "_id").
+		Limit(20)
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$or":[{"created_at":{"$lt":"2026-08-01"}},{"_id":{"$gt":"507f1f77bcf86cd799439011"},"created_at":"2026-08-01"}]}
+}
+
+// An empty branch is refused. The server rejects an empty $or outright, and a
+// branch of {} matches every document, so a query meant to narrow would return
+// the whole collection.
+func ExampleQuery_Or_empty() {
+	q := good.NewQuery[User]().Or(bson.M{"role": "admin"}, bson.M{})
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrEmptyOr))
+	// Output:
+	// good: Or(branch 2): or has nothing to match on
 	// true
 }
 
