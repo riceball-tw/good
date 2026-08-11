@@ -410,6 +410,59 @@ Both are here, and they are spelled differently on purpose. `contains`, `starts 
 `like` quote what you give them; `regex` adds nothing at all, not even the `i` flag, so the pattern is
 only ever the one you wrote.
 
+### 17. The second `$or` that erased the first
+
+A list endpoint builds its filter in pieces. The handler adds what the caller is allowed to see, then the
+search box adds what they asked for:
+
+```go
+filter := bson.M{"tenant": tenantID}
+filter["$or"] = []any{bson.M{"owner": me}, bson.M{"shared": true}}   // what I may see
+...
+filter["$or"] = []any{bson.M{"name": term}, bson.M{"email": term}}   // what I searched for
+```
+
+One key, so the second assignment is the only one left. The query still runs, still returns rows, still
+looks filtered — it is a tenant-wide search with the permission clause gone. Nothing about the shape of the
+code says a condition was dropped, and no test that checks "search finds Ada" notices.
+
+`$and` is the only place a second `$or` can go, and putting it there is a line nobody writes because
+`filter["$or"] = ...` already looked like it worked.
+
+```go
+q.Or(bson.M{"owner": me}, bson.M{"shared": true}).
+	Or(bson.M{"name": term}, bson.M{"email": term})
+// (owner or shared) and (name or email) — both in force
+```
+
+Same for `Raw` and for repeated conditions on one field: merging is what this package does with a
+collision, and dropping one is what it never does.
+
+### 18. The `$exists` that was a string
+
+A filter built from query parameters, and the parameter is `?has_email=false`:
+
+```go
+coll.Find(ctx, bson.M{"email": bson.M{"$exists": r.URL.Query().Get("has_email")}})
+```
+
+`$exists` takes a bool, and MongoDB takes what you gave it and reads it for truthiness — in BSON terms,
+not Go's or JavaScript's. Measured against mongo:8, `{"$exists": "false"}` and `{"$exists": ""}` both match
+the documents that **have** the field, exactly as `true` does. So the query answers the opposite question,
+with no error from the server, no error from the driver, and a plausible number of rows.
+
+It is the one operator value worth checking at build time, because it is the one the server is happy to
+misread:
+
+```go
+users.Where("email", "exists", false)     // {"$exists": false}
+users.Where("email", "exists", "false")   // ErrBadExists, before it leaves the process
+users.Where("email", "$exists", 1)        // the truthiness rule, spelled out on purpose
+```
+
+The other array and meta operators need no check: `{"$size": "1"}` comes back as `Failed to parse $size.
+Expected a number`, and a build-time refusal would only repeat it.
+
 ## "Why not just use the driver?"
 
 Goo Driver IS MongoDB Go driver extended with a fluent builder API. You are. That is the point of the design, and it is what separates this from an ORM:
@@ -493,9 +546,9 @@ func main() {
 
 ## The whole API
 
-That heading is literal. This is all of it — two types, twenty functions and methods, nine sentinel
-errors — and every snippet below has a compiled counterpart in `example_test.go`, so the documentation
-cannot silently drift from the code.
+That heading is literal. This is all of it — two types, one builder, and the sentinel errors listed at the
+end — and every snippet below has a compiled counterpart in `example_test.go`, so the documentation cannot
+silently drift from the code.
 
 ### `Coll` — a typed collection
 
@@ -525,14 +578,42 @@ Equality produces a bare value, exactly as you would have written it by hand —
 | `<=` | `lte` | `$lte` |
 | `in` | | `$in` |
 | `nin` | `not in` | `$nin` |
+| `all` | | `$all` |
+| `size` | | `$size` |
+| `exists` | | `$exists`, and it takes a bool |
+| `type` | | `$type` |
+| `mod` | | `$mod` |
+| `elemMatch` | `elem match` | `$elemMatch` |
 | `contains` | | `$regex` + `$options: "i"`, quoted |
 | `starts with` | `startswith` | the same, anchored with `^` |
 | `ends with` | `endswith` | the same, anchored with `$` |
 | `like` | | the same, from an SQL `LIKE` pattern |
 | `regex` | | `$regex`, raw |
 
-Operator case and surrounding spaces are forgiven: `"  GTE "` is `>=`. An operator not on this table is
-an error.
+Operator case and surrounding spaces are forgiven: `"  GTE "` is `>=`. A **word** not on this table is an
+error. A name starting with `$` is not checked at all and goes to the server as spelled, which is how an
+operator this package has never heard of still works:
+
+```go
+users.Where("loc", "$near", bson.M{"$geometry": p})
+users.Where("age", "$not", bson.M{"$gt": 5})        // $not is a field operator
+users.Where("loc", "$near", p).Where("loc", "$maxDistance", 500)   // one field document
+```
+
+The case is kept, because the server's names are camelCase and it rejects the rest — `$elemmatch` is
+`unknown operator: $elemmatch` — and a typo in one is the server's error rather than the chain's. That is
+the trade the `$` makes: a word is yours to spell from the table, a `$`-name is yours to get right.
+
+The array and meta operators pass their value through, since a wrong one comes back named:
+`{"$size": "1"}` is `Failed to parse $size. Expected a number`. `exists` is the exception, and takes a
+bool:
+
+```go
+users.Where("email", "exists", false)     // {"email": {"$exists": false}}
+users.Where("email", "exists", "false")   // ErrBadExists
+```
+
+Bug #18 below is why.
 
 The four quoting operators are the ones a search box can reach. Every regular-expression
 metacharacter in the value is a literal, and the match ignores case:
@@ -583,6 +664,65 @@ users.Where("address.city", "=", "Taipei")
 Two names are refused: blank or all-spaces (`ErrEmptyField`), and anything starting with `$`
 (`ErrReservedField`) — those belong to the query language, and `$and` in particular is where merged
 conditions go.
+
+### `Or` — any one of these, and the rest of the query
+
+```go
+users.Where("status", "=", "active").Or(
+	bson.M{"role": "admin"},
+	bson.M{"role": "owner"},
+)
+// {"status": "active", "$or": [{"role": "admin"}, {"role": "owner"}]}
+```
+
+A branch is a filter document, so another query's `Filter()` is a branch, and nothing inside one is
+checked — it is `Raw`'s escape hatch one branch at a time.
+
+Called twice it **composes**, it does not overwrite:
+
+```go
+users.Query().
+	Or(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
+	Or(bson.M{"region": "eu"}, bson.M{"region": "us"})
+// (admin or owner) and (eu or us)
+```
+
+The second `$or` cannot share the key, so it goes under `$and` and both are in force. Bug #17 below is the
+version of that which loses one.
+
+No branches, or an empty branch among them, is `ErrEmptyOr` — both are what a branch list built from a
+request looks like when the request carried nothing, and neither means what it appears to. The server
+rejects an empty `$or` outright; a branch of `{}` matches **every** document, so the query meant to narrow
+returns the whole collection, and it still counts as filtered for `ErrUnfilteredWrite`.
+
+There is no `And`, `Nor` or `Not`. `Where` already ANDs, `$not` is a field operator and arrives through the
+`$`-passthrough, and `$nor` is a `Raw` away — none of them would be a second way to say something, and all
+three would be a second way to spell it.
+
+### `Raw` — a hand-written filter, joined with AND
+
+```go
+users.Where("status", "=", "active").
+	Raw(bson.M{"$expr": bson.M{"$gt": []any{"$spent", "$budget"}}})
+
+users.Query().Raw(bson.M{"loc": bson.M{"$nearSphere": p, "$maxDistance": 500}})
+users.Query().Raw(bson.M{"$nor": []any{bson.M{"role": "admin"}}})
+```
+
+Nothing in it is checked. Field names, operator names and values are yours, which is what makes it the
+hatch rather than a second `Where`: the blank and `$`-prefixed names `Where` refuses are yours to write
+here.
+
+Each key is **merged**, so nothing is replaced — a field this query already has a condition on keeps both,
+sharing an operator document when it can and going under `$and` when it cannot:
+
+```go
+users.Where("age", ">=", 18).Raw(bson.M{"age": bson.M{"$lt": 65}})
+// {"age": {"$gte": 18, "$lt": 65}}
+```
+
+Keys are merged in sorted order, so the filter comes out the same every run — Go randomises map iteration,
+and two keys that both fall to `$and` would otherwise land there in either order.
 
 ### `ID` — one document by its `_id`
 
@@ -693,8 +833,25 @@ page, err := users.Query().Where("_id", ">", lastID).Sort("_id").Limit(20).All(c
 ```
 
 That is the whole of it, which is why there is no `After()` and no page-token type: cursor paging is
-`Where` plus `Sort` plus `Limit`. A compound cursor — "the same `created_at`, then a bigger `_id`" —
-needs `$or`, so for now pass that filter to a driver call or write it with `bson.M`.
+`Where` plus `Sort` plus `Limit`.
+
+A compound cursor is the case where the sort key is not unique on its own, so the boundary is "a smaller
+`created_at`, **or** the same one and a bigger `_id`". That is an OR, and `Or` is where it lives:
+
+```go
+page, err := users.Query().
+	Or(
+		bson.M{"created_at": bson.M{"$lt": last.CreatedAt}},
+		bson.M{"created_at": last.CreatedAt, "_id": bson.M{"$gt": last.ID}},
+	).
+	Sort("-created_at", "_id").
+	Limit(20).
+	All(ctx)
+```
+
+Still no helper for it: the shape depends on how many keys the sort has and which way each one goes, and
+a helper would have to be told all of that anyway. `TestIntegrationCompoundCursorPageWalksEveryDocumentOnce`
+walks a collection with ties in it this way, so the recipe is checked rather than just written down.
 
 ### Reading
 
@@ -872,6 +1029,8 @@ users.Where("age", "bogus", 1).All(ctx)
 |---|---|
 | `good.ErrBadOperator` | `Where` got an operator this package does not know |
 | `good.ErrBadPattern` | a string operator got a value that is not a string |
+| `good.ErrBadExists` | the `exists` operator got a value that is not a bool |
+| `good.ErrEmptyOr` | `Or` got no filters, or one with nothing in it |
 | `good.ErrEmptyField` | a field name was blank or only spaces |
 | `good.ErrReservedField` | a field name began with `$` |
 | `good.ErrBadID` | `ID` got a string that is not a 24-character hex `ObjectID` |
@@ -903,8 +1062,9 @@ Deliberately, and worth knowing before you adopt it:
   would be a second language for the one the manual already documents.
 - **No approximate count.** `Count` is the accurate one; `users.EstimatedDocumentCount(ctx)` on the
   embedded collection is the O(1) reading, and it takes no filter because it cannot have one.
-- **No `$or`, `$not`, `$elemMatch`.** Write them as `bson.M` and pass them to a driver call, or mix:
-  `users.Find(ctx, bson.M{"$or": ...})` then `good.Decode`.
+- **No `And`, `Nor` or `Not` method.** `Where` already ANDs, `$not` is a field operator and arrives through
+  the `$`-passthrough, and `$nor` is `Raw(bson.M{"$nor": ...})`. Each would be a second spelling of
+  something already here.
 - **No text-index or Atlas Search wrapper.** `contains` is a regular expression, not `$text`. When a
   scan is too slow, that is an index decision and a different query language, both of which stay yours.
 - **No indexes, transactions or change streams.** Already on the embedded collection, unchanged.
@@ -926,6 +1086,9 @@ use it.
   so `var u good.Update` then `u.Set(...)` needs no constructor.
 - **Nothing is added behind your back.** No soft deletes, no default scopes, no automatic timestamps,
   no operator guessed from a typo.
+- **Two conditions never become one.** `Where`, `Raw` and `Or` merge into what is already there — sharing
+  an operator document when they can, going under `$and` when they cannot. Nothing you asked for is
+  dropped, and a second `Or` is an AND of two ORs rather than a replacement.
 - **A write says no rather than ignoring you.** An option a write command cannot carry is an error, not
   a silent drop, and an empty filter is an error rather than the whole collection.
 - **Caller options win.** Driver options passed to a terminal method are applied last.

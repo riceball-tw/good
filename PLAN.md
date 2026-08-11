@@ -152,21 +152,17 @@ The quoting operators force `$options: "i"`; `regex` stays raw, flags included.
 
 ### Slice 7 — composition
 
-Ship: `Raw`, `Or`, `$`-prefixed passthrough, and the remaining operators `all`, `size`, `exists`,
-`type`, `mod`, `elemMatch`/`elem match`.
+**Done** — see the decisions log below. Shipped `Raw`, `Or`, the `$`-prefixed operator passthrough and the
+operators `all`, `size`, `exists`, `type`, `mod`, `elemMatch`/`elem match`, with `ErrEmptyOr` and
+`ErrBadExists` as the two new sentinels, and `andList` widened to every slice kind.
 
-Review: `Or(A,B).Or(C,D)` must compose as `(A∨B) ∧ (C∨D)`, not overwrite — that works today only
-because `merge` pushes the second `$or` into `$and`. Add a test that pins this behaviour by name so
-a future `merge` refactor cannot break it silently. Also decide whether `Nor`/`Not`/`And(...)`
-belong here for symmetry (cheap to add, currently absent).
+`Or(A,B).Or(C,D)` composes as `(A∨B) ∧ (C∨D)`, pinned by name in
+`TestDoubleOrComposesRatherThanOverwriting` so a later `merge` refactor cannot lose one silently. No
+`Nor`, `Not` or `And`: `Where` already ANDs, `$not` is a field operator and so arrives through the
+passthrough, and `$nor` is one `Raw` call.
 
-Tests: double `Or`; `Raw` merges rather than replaces; `$near` passthrough; each remaining operator.
-
-Carried in from slice 2b: `Or` is what makes a **compound** cursor page expressible —
-`(created_at < c) ∨ (created_at = c ∧ _id > i)`, the shape needed when the sort key is not unique on its
-own. Single-key cursor paging already works without it (`Where` + `Sort` + `Limit`). Add that example to
-the README's paging section when this slice lands, and decide then whether it is common enough to earn a
-helper — the answer in slice 2b was no.
+The compound cursor page carried in from slice 2b is in the README's paging section and in
+`TestIntegrationCompoundCursorPageWalksEveryDocumentOnce`, still with no helper.
 
 ### Slice 8 — Clone
 
@@ -518,6 +514,65 @@ for wildcards; the quoting operators are for literals.
 answer to that is an index decision plus a different query language, neither of which is a builder
 call. Said in the README rather than wrapped, so the ceiling is visible before it is hit.
 
+**Slice 7, the `$`-passthrough is unchecked and keeps its case.** `Where("loc", "$near", v)` builds
+`{"loc": {"$near": v}}` with no validation of the name, which is the one place this package lets a typo
+reach the server: `$gtee` comes back as *unknown operator: $gtee* rather than as a build error. The sigil is
+what buys it — a word is checked against the operator table, a `$`-name is the caller's to get right — and
+without it every server release adds operators this package cannot express. Lowercasing the name would
+break it outright: measured against mongo:8, `$elemmatch` is *unknown operator: $elemmatch*, so the
+server's camelCase is load-bearing. Consequence, tested: `$eq` is **not** collapsed to a bare value the way
+`=` is, since passed through means passed through.
+
+**Slice 7, `exists` takes a bool and nothing else** (`ErrBadExists`). This is the one operator value that
+is checked at build time, and the reason is that the server is happy to misread it. Measured against
+mongo:8, `{"$exists": "false"}` and `{"$exists": ""}` both match the documents that *have* the field,
+exactly as `true` does — BSON truthiness, not Go's or JavaScript's — so `?has_email=false` reaching an
+unparsed filter answers the opposite question with no error anywhere. Every other value on `all`, `size`,
+`type`, `mod` and `elemMatch` passes through, because the server names what is wrong with it: *Failed to
+parse $size. Expected a number*, *$all needs an array*, *Unknown type name alias*, *malformed mod, needs to
+be an array*, *$elemMatch needs an Object*. The line is the same one slice 4 drew for `{"$set": {}}`: refuse
+what the server accepts and misreads, leave what it rejects to it. A named bool type is a bool, as a named
+string type is a pattern in slice 6, and the truthiness rule stays available as `Where(f, "$exists", 1)` —
+the passthrough shipping in the same slice is what makes the refusal cheap.
+
+**Slice 7, `Or` refuses no branches and an empty branch** (`ErrEmptyOr`). Upstream returns the query
+unchanged for `Or()`. Both shapes are what a branch list built from a request looks like when the request
+carried nothing, and neither means what it appears to: the server rejects `{"$or": []}` outright — *$or
+argument must be a non-empty array* — while `{"$or": [{}]}` returns every document, verified against
+mongo:8. So the endpoint that meant to narrow returns the whole collection, and `ErrUnfilteredWrite` cannot
+see it, because the query does have a filter. One sentinel covers both, as `ErrEmptyUpdate` covers three
+shapes, and the message names the branch: `good: Or(branch 2): or has nothing to match on`.
+
+**Slice 7, no `And`, `Nor` or `Not`.** `Where` already ANDs, so `And` would be a second spelling of the
+default — and a worse one, since `Raw` merges into an existing field document where `$and` cannot. `$not`
+is a *field* operator and therefore already reachable through the passthrough. `$nor` is
+`Raw(bson.M{"$nor": ...})`. What `Or` earns that these do not is the `[]bson.M` → `[]any` conversion loop
+(README bug #5) on the composer people actually reach for; `$nor` is rare enough that spelling it out is
+the honest cost. Same reasoning as slice 5's refusal of `CountAll` and `EstimatedCount`.
+
+**Slice 7, `Raw` merges every key and merges them in sorted order.** Merging rather than replacing is the
+point — a `Raw` on a field the query already has a condition on keeps both, exactly as a second `Where`
+would — and it is what makes `Or` composable, since `Or` is `Raw` with one key. The sorted iteration is for
+determinism: two keys that both fall to `$and` would otherwise land there in Go's map order, which differs
+run to run, so no test could assert on the filter and no two log lines would agree. That is the same
+property slice 12 needs for `String()`. Nothing inside a `Raw` is checked, including the blank and
+`$`-prefixed field names `Where` refuses; an `$and` handed to a query that already has one is nested rather
+than flattened, since AND inside AND means the same thing, and an integration test pins that the server
+takes it.
+
+**Slice 7, `andList` reads every slice kind and always returns a new slice.** The slice 1 note said `Raw`
+would make a foreign `$and` reachable and that reflection over slice kinds was the tidy way; it is. A
+`bson.A` is a named type that `case []any` does not catch, and read as one opaque branch it builds
+`{"$and": [[…]]}`, which the server rejects — so the branches must be *flattened*, not wrapped. The copy is
+the second half: appending in place would write a branch of this query into an array the caller passed to
+`Raw` and may still hold, which is the one thing `merge`'s comment promises never happens. Cost is an
+allocation per `$and` append on a filter with single-digit branches. Both halves have a test that fails
+without them.
+
+**Slice 7, note for slice 8.** `Raw` and `Or` put branch lists in the filter — `[]any` of `bson.M`, and
+whatever shape a caller handed to `Raw` — so `deepCopy` must walk `$and`/`$or` branches, not just nested
+operator documents. The plan's slice 8 list already names `bson.A` and `[]bson.M`; this is why they matter.
+
 ## Carry-over issue ledger
 
 Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `../sunday-driver`.
@@ -546,7 +601,11 @@ Tracked so nothing is lost in the port. "Fixed upstream" = already correct in `.
 | An empty filter reaching a write empties the collection | Not previously raised | Slice 4 (`ErrUnfilteredWrite`, done) |
 | The server accepts `{"$set": {}}` and reports a successful no-op | Not previously raised; contradicts what slice 4 was planned around | Slice 4 (`ErrEmptyUpdate`, done) |
 | Doubled `sunday: ` prefix in wrapped errors | Not previously raised | Fixed in slice 1 |
-| `andList` drops branches when `$and` is a `bson.A` | Not previously raised | Slice 7 (`Raw` makes it reachable) |
+| `andList` wraps rather than flattens a `bson.A` `$and`, building `{"$and": [[…]]}` | Not previously raised | Slice 7 (reflection over slice kinds, done) |
+| Appending to a `$and` that came from `Raw` writes into the caller's array | Not previously raised | Slice 7 (`andList` copies, done) |
+| Upstream `Or()` with no filters silently drops the condition, and an empty branch matches everything | Not previously raised | Slice 7 (`ErrEmptyOr`, done) |
+| The server reads a non-bool `$exists` for truthiness, so `"false"` means "has the field" | Not previously raised | Slice 7 (`ErrBadExists`, done) |
+| README claimed no `$or`, `$not` or `$elemMatch`, and cited stale symbol and sentinel counts | Fixed: the claims were removed and the counts are gone rather than corrected | Slice 7 (done) |
 | `bson.M`'s own rendering has non-deterministic key order | Not previously raised | Slice 12 (`String()` must sort keys to be assertable) |
 
 ## Verification bar — every slice
