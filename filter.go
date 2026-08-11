@@ -14,8 +14,23 @@ import (
 // key. Equality returns the value itself, so the filter reads the way you would
 // have written it by hand: {"status": "active"}, not {"status": {"$eq": ...}}.
 func cond(op string, value any) (any, error) {
-	name := strings.ToLower(strings.TrimSpace(op))
-	switch name {
+	name := strings.TrimSpace(op)
+
+	// A $-prefixed operator is passed through exactly as spelled, so an operator
+	// this package has never heard of still works — {"loc": {"$near": ...}} —
+	// and a new one in the next server release needs no release here.
+	//
+	// The case is kept, because the server's own names are camelCase and it
+	// rejects the rest: verified against mongo:8, "$elemmatch" is "unknown
+	// operator: $elemmatch". That is also what a typo becomes, "$gtee" and all,
+	// so the sigil is the caller saying "this name is mine to get right"; a word
+	// is still checked against the table below.
+	if strings.HasPrefix(name, "$") {
+		return bson.M{name: value}, nil
+	}
+
+	lower := strings.ToLower(name)
+	switch lower {
 	case "=", "==", "eq":
 		return value, nil
 	case "!=", "<>", "ne":
@@ -32,8 +47,27 @@ func cond(op string, value any) (any, error) {
 		return bson.M{"$in": value}, nil
 	case "nin", "not in":
 		return bson.M{"$nin": value}, nil
+	// The array and meta operators pass their value through, as in and nin do:
+	// the server rejects a wrong one loudly and says which — measured against
+	// mongo:8, {"$size": "1"} is "Failed to parse $size. Expected a number",
+	// {"$all": "x"} is "$all needs an array", {"$type": "banana"} is "Unknown
+	// type name alias" and {"$mod": 2} is "malformed mod, needs to be an array".
+	// A build-time check would only repeat them. exists is the exception, and
+	// [existsCond] says why.
+	case "all":
+		return bson.M{"$all": value}, nil
+	case "size":
+		return bson.M{"$size": value}, nil
+	case "exists":
+		return existsCond(value)
+	case "type":
+		return bson.M{"$type": value}, nil
+	case "mod":
+		return bson.M{"$mod": value}, nil
+	case "elemmatch", "elem match":
+		return bson.M{"$elemMatch": value}, nil
 	case "contains", "starts with", "startswith", "ends with", "endswith", "like":
-		return text(name, value)
+		return text(lower, value)
 	case "regex":
 		// Raw and unmodified, down to the flags: this is the escape hatch the
 		// quoting operators are built on, so anything added here would be a
@@ -43,6 +77,30 @@ func cond(op string, value any) (any, error) {
 	default:
 		return nil, fmt.Errorf("%w %q", ErrBadOperator, op)
 	}
+}
+
+// existsCond builds the $exists document, which takes true or false and nothing
+// else here.
+//
+// MongoDB itself takes any value and reads it for truthiness, in BSON terms
+// rather than Go or JavaScript ones. Measured against mongo:8, both
+// {"$exists": "false"} and {"$exists": ""} match the documents that *have* the
+// field, exactly as true does — so a value that arrived as text from a query
+// string answers the opposite question, with no error anywhere. That is the
+// silent wrong answer this package refuses, and unlike the operators above it
+// cannot be left to the server, because the server is happy with it.
+//
+// A named bool type is a bool, the way a named string type is a pattern in
+// [pattern]. A caller who wants the truthiness rule has the $-passthrough:
+// Where("email", "$exists", 1).
+func existsCond(v any) (any, error) {
+	if b, ok := v.(bool); ok {
+		return bson.M{"$exists": b}, nil
+	}
+	if rv := reflect.ValueOf(v); rv.IsValid() && rv.Kind() == reflect.Bool {
+		return bson.M{"$exists": rv.Bool()}, nil
+	}
+	return nil, fmt.Errorf("%w, got %T", ErrBadExists, v)
 }
 
 // text builds the operator document for one of the quoting string operators.
@@ -250,16 +308,30 @@ func sortKey(spec string) (string, int, error) {
 	return s, dir, nil
 }
 
-// andList returns the existing $and branches, ready to append to. Nothing in
-// this package writes $and in any shape other than []any, and an unrecognised
-// shape is kept as a single branch rather than dropped.
+// andList returns the existing $and branches, ready to append to.
+//
+// [merge] writes []any, but [Query.Raw] lets a caller hand over any shape at
+// all, so every slice kind is read through reflection: bson.A is a named type
+// and would not match a case []any, and a bson.A read as one opaque branch
+// builds {"$and": [[...]]}, which the server rejects. A value that is not a
+// slice is kept as a single branch rather than dropped — a document there is the
+// caller's mistake, and the server names it either way.
+//
+// The result is always a new slice, so appending to it never writes into an
+// array the caller passed to Raw and may still be holding. That keeps merge's
+// rule true: this package writes only into containers it built itself.
 func andList(m bson.M) []any {
-	switch v := m["$and"].(type) {
-	case nil:
+	v, ok := m["$and"]
+	if !ok || v == nil {
 		return nil
-	case []any:
-		return v
-	default:
+	}
+	rv := reflect.ValueOf(v)
+	if k := rv.Kind(); k != reflect.Slice && k != reflect.Array {
 		return []any{v}
 	}
+	out := make([]any, rv.Len())
+	for i := range out {
+		out[i] = rv.Index(i).Interface()
+	}
+	return out
 }

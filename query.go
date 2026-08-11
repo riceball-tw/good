@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -103,6 +105,20 @@ func (q *Query[T]) check() error {
 // Operators: =, !=, >, >=, <, <=, in, nin. Case and surrounding spaces are
 // forgiven, and gt/gte/lt/lte/ne/eq work as words.
 //
+// For arrays and for the shape of a field there are all, size, exists, type, mod
+// and elemMatch:
+//
+//	q.Where("tags", "all", []string{"go", "db"})   // has every one of them
+//	q.Where("tags", "size", 2)                     // exactly two elements
+//	q.Where("email", "exists", false)              // no such field
+//	q.Where("scores", "elemMatch", bson.M{"$gt": 80, "$lt": 90})
+//
+// Their values go to the server as given, since a wrong one is an error the
+// server names — except exists, which takes a bool and nothing else
+// ([ErrBadExists]). MongoDB reads any other value for truthiness without
+// complaint, so an unparsed "false" from a query string would match the
+// documents that do have the field.
+//
 // For text there are contains, starts with, ends with, like and regex:
 //
 //	q.Where("name", "contains", "bo")      // {"$regex": "bo", "$options": "i"}
@@ -131,9 +147,19 @@ func (q *Query[T]) check() error {
 // language, and a term the server cannot compile is an error from the query
 // rather than a search that found nothing.
 //
-// An operator this package does not know is an error, not a fallback to
-// equality: a typo must not become a query that quietly matches the wrong
-// documents.
+// An operator beginning with "$" is passed through as spelled, which is how one
+// this package has no word for still works:
+//
+//	q.Where("loc", "$near", bson.M{"$geometry": p})
+//	q.Where("age", "$not", bson.M{"$gt": 5})   // $not is a field operator
+//
+// It keeps its case, since the server's names are camelCase and it rejects the
+// rest, and nothing about it is checked — "$gtee" is an error from the server
+// rather than from the chain. That is the trade the sigil makes: a word is
+// checked against the list above, a $-name is the caller's to get right.
+//
+// A word this package does not know is an error, not a fallback to equality: a
+// typo must not become a query that quietly matches the wrong documents.
 //
 // The field name is used exactly as given — MongoDB allows spaces and dots in
 // field names, and dots reach into subdocuments — with two exceptions. A name
@@ -185,6 +211,80 @@ func (q *Query[T]) ID(id any) *Query[T] {
 	}
 	merge(q.filter, "_id", v)
 	return q
+}
+
+// Raw joins a hand-written filter with AND. It is the escape hatch for anything
+// [Query.Where] does not reach:
+//
+//	q.Raw(bson.M{"$nor": []any{bson.M{"role": "admin"}}})
+//	q.Raw(bson.M{"loc": bson.M{"$nearSphere": p, "$maxDistance": 500}})
+//	q.Raw(bson.M{"$expr": bson.M{"$gt": []any{"$spent", "$budget"}}})
+//
+// Nothing in it is checked. Field names, operator names and values are the
+// caller's, which is what makes it the hatch: the blank and $-prefixed names
+// Where refuses are yours to write here, $and, $or and $nor included.
+//
+// Each key is merged the way Where's are, so nothing is replaced. A field this
+// query already has a condition on keeps both — they share an operator document
+// when they can, and the newcomer goes under $and when they cannot — and an $and
+// handed to a query that already has one is nested inside it, which means the
+// same thing.
+//
+// Keys are merged in sorted order, so the filter comes out the same every run.
+// Go randomises map iteration, and two keys that both fall to $and would
+// otherwise land there in either order, which no test could assert on and no two
+// log lines would agree about.
+func (q *Query[T]) Raw(filter bson.M) *Query[T] {
+	for _, k := range slices.Sorted(maps.Keys(filter)) {
+		merge(q.filter, k, filter[k])
+	}
+	return q
+}
+
+// Or matches documents satisfying any one of the given filters, joined to the
+// rest of the query with AND:
+//
+//	q.Where("status", "=", "active").Or(
+//		bson.M{"role": "admin"},
+//		bson.M{"role": "owner"},
+//	)
+//	// {"status": "active", "$or": [{"role": "admin"}, {"role": "owner"}]}
+//
+// Called twice it composes rather than overwriting: the second $or cannot share
+// the key, so it goes under $and and the query means (A or B) and (C or D). Both
+// are in force, as two Wheres are.
+//
+// It is what a compound cursor page is made of, where the sort key is not unique
+// on its own and _id breaks the tie:
+//
+//	q.Or(
+//		bson.M{"created_at": bson.M{"$lt": lastAt}},
+//		bson.M{"created_at": lastAt, "_id": bson.M{"$gt": lastID}},
+//	).Sort("-created_at", "_id").Limit(20)
+//
+// A branch is a filter document and nothing inside it is checked, so it is
+// [Query.Raw]'s hatch one branch at a time, and another query's [Query.Filter]
+// is a branch.
+//
+// No branches at all is [ErrEmptyOr], and so is an empty branch among them: both
+// are what a list built from a request looks like when the request had nothing in
+// it, and neither means what it appears to. The server rejects an empty $or
+// outright, while an empty branch matches every document — verified against
+// mongo:8, {"$or": [{}]} returns the whole collection — so the query that was
+// meant to narrow widens instead, and it still has a filter as far as
+// [ErrUnfilteredWrite] can tell.
+func (q *Query[T]) Or(filters ...bson.M) *Query[T] {
+	if len(filters) == 0 {
+		return q.fail(fmt.Errorf("good: Or(): %w", ErrEmptyOr))
+	}
+	branches := make([]any, len(filters))
+	for i, f := range filters {
+		if len(f) == 0 {
+			return q.fail(fmt.Errorf("good: Or(branch %d): %w", i+1, ErrEmptyOr))
+		}
+		branches[i] = f
+	}
+	return q.Raw(bson.M{"$or": branches})
 }
 
 // Filter returns the filter as built so far. Log it, assert on it in a test, or

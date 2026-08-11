@@ -15,7 +15,18 @@ var (
 	// does not know. An unknown operator is never treated as equality — that
 	// would turn a typo into a query which silently matches the wrong
 	// documents.
+	//
+	// An operator beginning with "$" is not checked at all: it is passed to the
+	// server as spelled, which is how an operator this package has no word for
+	// still works. A typo in one of those is the server's error rather than this.
 	ErrBadOperator = errors.New("unknown operator")
+
+	// ErrBadExists means the "exists" operator was given a value that is not a
+	// bool. MongoDB reads any other value for its truthiness and says nothing,
+	// so {"$exists": "false"} — a query string parameter that was never parsed —
+	// matches the documents that do have the field. For the truthiness rule on
+	// purpose, pass the operator as "$exists".
+	ErrBadExists = errors.New(`"exists" needs true or false`)
 
 	// ErrBadPattern means a string operator — contains, starts with, ends with
 	// or like — was given a value that is not a string. Formatting it instead
@@ -24,6 +35,14 @@ var (
 	// The raw "regex" operator is not checked, since a bson.Regex is a pattern
 	// too.
 	ErrBadPattern = errors.New("string operator needs a string")
+
+	// ErrEmptyOr means [Query.Or] was given no filters, or one with nothing in
+	// it. Both are what a branch list built from a request looks like when the
+	// request carried nothing, and neither says what it appears to: the server
+	// rejects an empty $or outright, while a branch of {} matches every document,
+	// so a query meant to narrow returns the whole collection — and it still
+	// counts as filtered for [ErrUnfilteredWrite].
+	ErrEmptyOr = errors.New("or has nothing to match on")
 
 	// ErrEmptyField means a field name was blank. MongoDB accepts "" as a field
 	// name, so without this check the server would take the query and match
