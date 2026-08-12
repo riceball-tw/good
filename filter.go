@@ -311,21 +311,35 @@ func sortKey(spec string) (string, int, error) {
 // andList returns the existing $and branches, ready to append to.
 //
 // [merge] writes []any, but [Query.Raw] lets a caller hand over any shape at
-// all, so every slice kind is read through reflection: bson.A is a named type
-// and would not match a case []any, and a bson.A read as one opaque branch
-// builds {"$and": [[...]]}, which the server rejects. A value that is not a
-// slice is kept as a single branch rather than dropped — a document there is the
-// caller's mistake, and the server names it either way.
-//
-// The result is always a new slice, so appending to it never writes into an
-// array the caller passed to Raw and may still be holding. That keeps merge's
-// rule true: this package writes only into containers it built itself.
+// all, so the value is read through [elems]: a bson.A read as one opaque branch
+// builds {"$and": [[...]]}, which the server rejects.
 func andList(m bson.M) []any {
 	v, ok := m["$and"]
 	if !ok || v == nil {
 		return nil
 	}
+	return elems(v)
+}
+
+// elems reads an array a caller may have handed over in any shape, as the value
+// of $and, $each or $pullAll.
+//
+// Every slice kind is read through reflection: bson.A is a named type and would
+// not match a case []any, so a type switch drops it into the "not an array"
+// branch and nests it one level deeper than the server accepts. A value that is
+// not a slice is kept as the single element it stands for rather than dropped —
+// a document where an array belongs is the caller's mistake, and the server
+// names it either way.
+//
+// The result is always a new slice, so appending to it never writes into an
+// array the caller passed to [Query.Raw] or [Update.Op] and may still be
+// holding. That keeps merge's rule true: this package writes only into
+// containers it built itself.
+func elems(v any) []any {
 	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return nil
+	}
 	if k := rv.Kind(); k != reflect.Slice && k != reflect.Array {
 		return []any{v}
 	}

@@ -586,6 +586,19 @@ func ExampleQuery_Page_badArgument() {
 	// true
 }
 
+// So is a page far enough out that its skip does not fit in an int64:
+// (page-1)*perPage would wrap around to a small skip and answer with page 1 of
+// the same query.
+func ExampleQuery_Page_overflow() {
+	q := good.NewQuery[User]().Sort("_id").Page(1<<62+1, 4)
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrBadPaging))
+	// Output:
+	// good: Page(4611686018427387905, 4): paging value out of range
+	// true
+}
+
 // Paging an unsorted query is refused too. MongoDB promises nothing about the
 // order of an unsorted query, so its page 2 is not the second page of anything:
 // pages can overlap or skip documents between one request and the next. Sort may
@@ -909,6 +922,18 @@ func ExampleUpdate_Op() {
 	fmt.Println(show(u.Doc()))
 	// Output:
 	// {"$bit":{"flags":{"or":4}}}
+}
+
+// Pushing onto a $each an earlier Op put there appends to it, whatever slice
+// kind it was written as — bson.A here — and keeps the modifiers alongside it.
+func ExampleUpdate_Op_each() {
+	u := new(good.Update).
+		Op("$push", bson.M{"tags": bson.M{"$each": bson.A{"go"}, "$position": 0}}).
+		Push("tags", "db")
+
+	fmt.Println(show(u.Doc()))
+	// Output:
+	// {"$push":{"tags":{"$each":["go","db"],"$position":0}}}
 }
 
 // Doc is the update as built so far: log it, assert on it, or hand it to a

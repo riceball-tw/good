@@ -806,6 +806,14 @@ read as the first page, since it usually means an unvalidated query string reach
 negative `Skip` or `Limit` is the same error. Zero means unset for both, which is what the driver
 already reads a limit of 0 as.
 
+A page so far out that `(page-1)*perPage` does not fit in an `int64` is the same error. The
+multiplication wraps around, and a wrap that lands on a positive skip would answer page `1<<62` with
+page 1 and no error — the same unvalidated query string, one refusal further out.
+
+```go
+users.Query().Sort("_id").Page(1<<62+1, 4)   // good: Page(4611686018427387905, 4): paging value out of range
+```
+
 Paging a query with no sort is `ErrUnsortedPage`. `Sort` may come before or after `Page`; the check
 runs at the terminal method.
 
@@ -951,6 +959,20 @@ users.Query().ID(id).UpdateOne(ctx, mongo.Pipeline{...})                     // 
 on one field push both values, because MongoDB allows one entry per field per operator and overwriting
 would drop values silently. Setting one field twice keeps the later value, as an assignment does.
 
+Merging reads an array a caller wrote through `Op` in whatever shape it arrived — `bson.A`, `[]any`,
+`[]string` — so pushing onto one appends to it rather than burying it one level deeper:
+
+```go
+u := new(good.Update).
+    Op("$push", bson.M{"tags": bson.M{"$each": bson.A{"go"}, "$position": 0}}).
+    Push("tags", "db")
+// {"$push": {"tags": {"$each": ["go", "db"], "$position": 0}}}   — $position kept, nothing nested
+```
+
+Build through the pointer, though: an `Update` copied by value shares the document built so far but
+carries its own error, so an error recorded on the copy is reported by neither the original nor the
+write it is passed to.
+
 **What a write refuses.** Skip, limit and page are `ErrPagedWrite`; an empty filter is
 `ErrUnfilteredWrite`; a sort on `DeleteOne` is `ErrSortedDelete`. A sort on `UpdateOne` and `Replace`
 is honoured (MongoDB 8.0 and up), and on `Update` and `Delete` it is ignored, because order means
@@ -1035,7 +1057,7 @@ users.Where("age", "bogus", 1).All(ctx)
 | `good.ErrReservedField` | a field name began with `$` |
 | `good.ErrBadID` | `ID` got a string that is not a 24-character hex `ObjectID` |
 | `good.ErrMixedProjection` | `Select` and `Omit` were combined on one query |
-| `good.ErrBadPaging` | a negative `Skip` or `Limit`, or a `Page` argument below 1 |
+| `good.ErrBadPaging` | a negative `Skip` or `Limit`, a `Page` argument below 1, or a page whose skip overflows |
 | `good.ErrUnsortedPage` | `Page` was used on a query with no sort |
 | `good.ErrEmptyUpdate` | an `Update` would write nothing, or an operator got no fields |
 | `good.ErrBadUpdateOp` | `Op` got an operator name that does not begin with `$` |

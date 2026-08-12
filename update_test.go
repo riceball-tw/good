@@ -191,6 +191,69 @@ func TestAccumulatingKeepsTheModifiersAlongsideEach(t *testing.T) {
 	}}})
 }
 
+func TestAccumulatingOntoAnyArrayShapeOpPutThere(t *testing.T) {
+	// Op takes the document as the caller wrote it, and bson.A is the shape the
+	// driver's own documentation uses. A type switch on []any misses it, and the
+	// operator document then became element 0 of a new $each: the values already
+	// there turned into {"$each": [{"$each": [...]}, "db"]}, which the server
+	// stores as a nested array with no error.
+	for _, tt := range []struct {
+		name string
+		got  *good.Update
+		want bson.M
+	}{
+		{
+			"$each as a bson.A",
+			new(good.Update).
+				Op("$push", bson.M{"tags": bson.M{"$each": bson.A{"go"}}}).
+				Push("tags", "db"),
+			bson.M{"$push": bson.M{"tags": bson.M{"$each": []any{"go", "db"}}}},
+		},
+		{
+			"$each as a typed slice",
+			new(good.Update).
+				Op("$addToSet", bson.M{"tags": bson.M{"$each": []string{"go"}}}).
+				AddToSet("tags", "db"),
+			bson.M{"$addToSet": bson.M{"tags": bson.M{"$each": []any{"go", "db"}}}},
+		},
+		{
+			"$pullAll as a bson.A",
+			new(good.Update).
+				Op("$pullAll", bson.M{"tags": bson.A{"go"}}).
+				PullAll("tags", "db"),
+			bson.M{"$pullAll": bson.M{"tags": []any{"go", "db"}}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eq(t, tt.got.Doc(), tt.want)
+		})
+	}
+}
+
+func TestAccumulatingOntoAnEachInABsonD(t *testing.T) {
+	// The same document in the other shape Op takes. The modifiers keep their
+	// places, since the key order is the caller's.
+	u := new(good.Update).
+		Op("$push", bson.M{"tags": bson.D{
+			{Key: "$each", Value: bson.A{"go"}},
+			{Key: "$position", Value: 0},
+		}}).
+		Push("tags", "db")
+	eq(t, u.Doc(), bson.M{"$push": bson.M{"tags": bson.D{
+		{Key: "$each", Value: []any{"go", "db"}},
+		{Key: "$position", Value: 0},
+	}}})
+}
+
+func TestAccumulatingDoesNotWriteIntoTheCallersArray(t *testing.T) {
+	// merge's rule: this package writes only into containers it built itself, and
+	// the array under $each came from the caller.
+	have := bson.A{"go"}
+	doc := bson.M{"tags": bson.M{"$each": have}}
+	new(good.Update).Op("$push", doc).Push("tags", "db")
+	eq(t, have, bson.A{"go"})
+}
+
 func TestPushOfASliceIsOneElement(t *testing.T) {
 	// One value is one element, whatever that value is. Documented, because the
 	// alternative reading is the one people expect.

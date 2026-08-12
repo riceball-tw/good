@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 
@@ -461,7 +462,10 @@ func (q *Query[T]) Limit(n int64) *Query[T] {
 //
 //	q.Sort("-created_at", "_id").Page(2, 20)
 //
-// Both arguments must be at least 1, or the query fails with [ErrBadPaging].
+// Both arguments must be at least 1, or the query fails with [ErrBadPaging]. So
+// is a page whose skip does not fit in an int64: (page-1)*perPage would wrap
+// around to a small skip and answer with page 1 of the same query, which is the
+// silent wrong answer the page-0 refusal is there to avoid.
 //
 // The query must also have a sort, or it fails with [ErrUnsortedPage]. MongoDB
 // promises nothing about the order of an unsorted query, so unsorted page 2 is
@@ -474,7 +478,7 @@ func (q *Query[T]) Limit(n int64) *Query[T] {
 // leaves the documents inside a run of ties in no fixed order, so a document can
 // appear on two pages, or on none, while the collection is being written to.
 func (q *Query[T]) Page(page, perPage int64) *Query[T] {
-	if page < 1 || perPage < 1 {
+	if page < 1 || perPage < 1 || page-1 > math.MaxInt64/perPage {
 		return q.fail(fmt.Errorf("good: Page(%d, %d): %w", page, perPage, ErrBadPaging))
 	}
 	if q.needSort == nil {

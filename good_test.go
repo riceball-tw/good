@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -1277,6 +1278,40 @@ func TestPageRejectsArgumentsBelowOne(t *testing.T) {
 				t.Errorf("message should name the call and its arguments: %q", err)
 			}
 		})
+	}
+}
+
+func TestPageRejectsASkipThatWouldOverflow(t *testing.T) {
+	// (page-1)*perPage wraps around in int64, and a wrap that lands on a positive
+	// skip passes the negative check in Skip: page 1<<62 of 4 answered with page 1
+	// and no error at all. Refused where the number arrived instead.
+	for _, tc := range []struct {
+		name          string
+		page, perPage int64
+	}{
+		{"wraps to zero", 1<<62 + 1, 4},
+		{"wraps to a small positive skip", 1<<62 + 2, 4},
+		{"wraps past the negative check", math.MaxInt64/4 + 2, 4},
+		{"the largest page that still fits", math.MaxInt64/20 + 2, 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := q().Sort("_id").Page(tc.page, tc.perPage).Err()
+			if !errors.Is(err, good.ErrBadPaging) {
+				t.Fatalf("want ErrBadPaging, got %v", err)
+			}
+			if want := fmt.Sprintf("Page(%d, %d)", tc.page, tc.perPage); !strings.Contains(err.Error(), want) {
+				t.Errorf("message should name the call and its arguments: %q", err)
+			}
+		})
+	}
+}
+
+func TestPageTakesTheLargestSkipThatFits(t *testing.T) {
+	// The check is on the skip, not on the page number, so a page whose skip does
+	// fit is still built — the boundary belongs on the arithmetic.
+	page := int64(math.MaxInt64/20 + 1)
+	if err := q().Sort("_id").Page(page, 20).Err(); err != nil {
+		t.Fatalf("page %d of 20 fits in an int64: %v", page, err)
 	}
 }
 

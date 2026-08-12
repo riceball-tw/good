@@ -40,6 +40,12 @@ import (
 // The documents an Update holds are its own, so the bson.M handed to [Update.Set]
 // can be reused or changed afterwards without changing the update. The values
 // inside it are shared, exactly as [Query.Where] shares the values in a filter.
+//
+// Every method takes a pointer, so build through one: an Update copied by value
+// is half a copy, sharing the document it has built so far but carrying its own
+// error. Building on the copy writes fields both of them then hold, while an
+// error it records is reported by neither the original nor the write the
+// original is passed to. Pass the *Update along instead of the Update.
 type Update struct {
 	doc bson.M
 	err error
@@ -254,26 +260,40 @@ func mergeEach(prev any, values []any) any {
 		// $each already there, so append to it — keeping any $position, $slice
 		// or $sort alongside it. The copy is because p may be a document the
 		// caller passed to Op, and this package does not write into those.
-		if have, ok := p["$each"].([]any); ok {
+		//
+		// The $each it holds is read through [elems], since a document that
+		// arrived through Op can spell its array as a bson.A or any other slice
+		// kind; treating one of those as "no $each here" would wrap the whole
+		// operator document as a single element and lose the values in it.
+		if have, ok := p["$each"]; ok {
 			next := bson.M{}
 			maps.Copy(next, p)
-			next["$each"] = append(slices.Clone(have), values...)
+			next["$each"] = append(elems(have), values...)
 			return next
 		}
+	case bson.D:
+		// The same document, in the shape Op also takes. The key order is the
+		// caller's, so $each is replaced where it stands.
+		for i, e := range p {
+			if e.Key == "$each" {
+				next := slices.Clone(p)
+				next[i].Value = append(elems(e.Value), values...)
+				return next
+			}
+		}
 	}
-	// Anything else stored for this field becomes the first element.
+	// Anything else stored for this field becomes the first element — including a
+	// slice, which is one element for the reason [Update.Push] documents.
 	return bson.M{"$each": append([]any{prev}, values...)}
 }
 
-// mergeList builds the value for $pullAll, which is a plain array.
+// mergeList builds the value for $pullAll, which is a plain array — of any slice
+// kind, when it came from [Update.Op], so it is read through [elems] too.
 func mergeList(prev any, values []any) any {
-	switch p := prev.(type) {
-	case nil:
+	if prev == nil {
 		return slices.Clone(values)
-	case []any:
-		return append(slices.Clone(p), values...)
 	}
-	return append([]any{prev}, values...)
+	return append(elems(prev), values...)
 }
 
 // opDoc returns the document under op, creating it — and the update's own map —

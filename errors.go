@@ -70,9 +70,11 @@ var (
 	ErrMixedProjection = errors.New("cannot mix Select and Omit in one projection")
 
 	// ErrBadPaging means a paging value cannot mean anything: a negative
-	// [Query.Skip] or [Query.Limit], or a [Query.Page] argument below 1. A page
-	// of 0 is refused rather than read as the first page, since it usually means
-	// an unvalidated query string reached the call.
+	// [Query.Skip] or [Query.Limit], or a [Query.Page] argument below 1, or a
+	// page far enough out that its skip does not fit in an int64. A page of 0 is
+	// refused rather than read as the first page, and a page of 1<<62 rather than
+	// read as page 1, since either usually means an unvalidated query string
+	// reached the call.
 	ErrBadPaging = errors.New("paging value out of range")
 
 	// ErrUnsortedPage means [Query.Page] was used on a query with no sort. Page
