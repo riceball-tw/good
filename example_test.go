@@ -1012,6 +1012,18 @@ func ExampleUpdate_Push() {
 	// {"$push":{"tags":{"$each":["go","db"]}}}
 }
 
+// PushSlice caps an array to its most recent entries — a log kept to the last
+// 100 — and PushSort and PushPosition are the same $each modifier by another
+// name. All three add an $each of their own when Push was never called, so
+// the array is still trimmed even on an update that pushes nothing new.
+func ExampleUpdate_PushSlice() {
+	u := good.Push("log", "entry").PushSlice("log", -100)
+
+	fmt.Println(show(u.Doc()))
+	// Output:
+	// {"$push":{"log":{"$each":["entry"],"$slice":-100}}}
+}
+
 // Op reaches an operator this package has no method for. Only the "$" is
 // checked: which operator it is, is your business.
 func ExampleUpdate_Op() {

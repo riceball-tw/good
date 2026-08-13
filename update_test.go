@@ -77,6 +77,21 @@ func TestUpdateOperators(t *testing.T) {
 		{"PopFirst", new(good.Update).PopFirst("q"), bson.M{"$pop": bson.M{"q": -1}}},
 		{"PopLast", new(good.Update).PopLast("q"), bson.M{"$pop": bson.M{"q": 1}}},
 		{
+			"PushSlice alone forces an empty $each",
+			new(good.Update).PushSlice("log", -100),
+			bson.M{"$push": bson.M{"log": bson.M{"$each": []any{}, "$slice": -100}}},
+		},
+		{
+			"PushSort alone forces an empty $each",
+			new(good.Update).PushSort("scores", -1),
+			bson.M{"$push": bson.M{"scores": bson.M{"$each": []any{}, "$sort": -1}}},
+		},
+		{
+			"PushPosition alone forces an empty $each",
+			new(good.Update).PushPosition("q", 0),
+			bson.M{"$push": bson.M{"q": bson.M{"$each": []any{}, "$position": 0}}},
+		},
+		{
 			"Op keeps an operator this package has no method for",
 			new(good.Update).Op("$bit", bson.M{"flags": bson.M{"or": 4}}),
 			bson.M{"$bit": bson.M{"flags": bson.M{"or": 4}}},
@@ -254,6 +269,44 @@ func TestAccumulatingDoesNotWriteIntoTheCallersArray(t *testing.T) {
 	eq(t, have, bson.A{"go"})
 }
 
+func TestPushModifiersComposeWithPushInEitherOrder(t *testing.T) {
+	// $slice needs $each next to it, and Push and PushSlice each build it if the
+	// other has not yet, so which one runs first must not matter.
+	for _, tt := range []struct {
+		name string
+		got  *good.Update
+	}{
+		{"modifier before Push", new(good.Update).PushSlice("log", -2).Push("log", "a", "b", "c")},
+		{"Push before modifier", new(good.Update).Push("log", "a", "b", "c").PushSlice("log", -2)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			eq(t, tt.got.Doc(), bson.M{"$push": bson.M{"log": bson.M{
+				"$each":  []any{"a", "b", "c"},
+				"$slice": -2,
+			}}})
+		})
+	}
+}
+
+func TestPushSliceCalledTwiceKeepsTheLaterValue(t *testing.T) {
+	u := new(good.Update).PushSlice("log", -100).PushSlice("log", -5)
+	eq(t, u.Doc(), bson.M{"$push": bson.M{"log": bson.M{"$each": []any{}, "$slice": -5}}})
+}
+
+func TestAllThreePushModifiersTogether(t *testing.T) {
+	u := new(good.Update).
+		Push("scores", 7).
+		PushPosition("scores", 0).
+		PushSort("scores", -1).
+		PushSlice("scores", -10)
+	eq(t, u.Doc(), bson.M{"$push": bson.M{"scores": bson.M{
+		"$each":     []any{7},
+		"$position": 0,
+		"$sort":     -1,
+		"$slice":    -10,
+	}}})
+}
+
 func TestPushOfASliceIsOneElement(t *testing.T) {
 	// One value is one element, whatever that value is. Documented, because the
 	// alternative reading is the one people expect.
@@ -293,6 +346,10 @@ func TestUpdateRejectsEmptyAndReservedFieldNames(t *testing.T) {
 			new(good.Update).PullAll("$x", "a"),
 			good.ErrReservedField,
 		},
+		{"PushSlice blank", new(good.Update).PushSlice("", -1), good.ErrEmptyField},
+		{"PushSlice reserved", new(good.Update).PushSlice("$x", -1), good.ErrReservedField},
+		{"PushSort reserved", new(good.Update).PushSort("$x", -1), good.ErrReservedField},
+		{"PushPosition reserved", new(good.Update).PushPosition("$x", 0), good.ErrReservedField},
 		{"Rename from", new(good.Update).Rename("$x", "ok"), good.ErrReservedField},
 		{"Rename to", new(good.Update).Rename("ok", "$x"), good.ErrReservedField},
 		{

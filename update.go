@@ -173,6 +173,37 @@ func (u *Update) PopLast(field string) *Update {
 	return u.op("PopLast", "$pop", bson.M{field: 1})
 }
 
+// PushSlice keeps only the first n elements of the array after [Update.Push]
+// runs, or the last n when n is negative — MongoDB's $slice, for a capped
+// array such as a log kept to its most recent entries:
+//
+//	u.Push("log", entry).PushSlice("log", -100) // push, then keep the last 100
+//
+// $slice only takes effect alongside $each, which the server requires and
+// this adds on its own if [Update.Push] was never called for the field, so
+// PushSlice("log", -100) with no push at all still trims what is stored.
+// PushSlice called again for the same field replaces the n, as [Update.Set]
+// replaces a value.
+func (u *Update) PushSlice(field string, n int) *Update {
+	return u.pushMod("PushSlice", field, "$slice", n)
+}
+
+// PushSort orders the array before [Update.PushSlice] trims it — MongoDB's
+// $sort, which like $slice needs $each alongside it and gets one the same way.
+// sort is 1 or -1 to sort the elements themselves, or a bson.D such as
+// bson.D{{Key: "score", Value: -1}} to sort array elements that are documents
+// by one of their fields.
+func (u *Update) PushSort(field string, sort any) *Update {
+	return u.pushMod("PushSort", field, "$sort", sort)
+}
+
+// PushPosition inserts at index n instead of appending, counting from the end
+// of the array when n is negative — MongoDB's $position, needing $each
+// alongside it as [Update.PushSlice] does.
+func (u *Update) PushPosition(field string, n int) *Update {
+	return u.pushMod("PushPosition", field, "$position", n)
+}
+
 // Op merges fields under an update operator this package has no method for.
 // Every other method is this with the operator filled in.
 //
@@ -294,6 +325,56 @@ func mergeList(prev any, values []any) any {
 		return slices.Clone(values)
 	}
 	return append(elems(prev), values...)
+}
+
+// pushMod sets one of $push's modifiers — $slice, $sort or $position — on
+// whatever the field's $push entry holds so far, shared by [Update.PushSlice],
+// [Update.PushSort] and [Update.PushPosition].
+func (u *Update) pushMod(call, field, key string, value any) *Update {
+	if err := checkField(call, field); err != nil {
+		return u.fail(err)
+	}
+	doc := u.opDoc("$push")
+	m := withEach(doc[field])
+	m[key] = value
+	doc[field] = m
+	return u
+}
+
+// withEach returns field's $push entry with an $each in it, wrapping a bare
+// pushed value — or nothing pushed at all — as $each holds one, since the
+// server requires $each alongside $slice, $sort and $position whether or not
+// [Update.Push] was ever called for the field.
+//
+// A prev already in $each form keeps every other key it has — $slice, $sort,
+// $position set by an earlier call, or one [Update.Op] wrote directly — the
+// same way [mergeEach] does, and the array is read through [elems] for the
+// same reason: a caller who reached the field through Op may have written it
+// as a bson.A or any other slice kind.
+func withEach(prev any) bson.M {
+	switch p := prev.(type) {
+	case nil:
+		return bson.M{"$each": []any{}}
+	case bson.M:
+		if have, ok := p["$each"]; ok {
+			next := bson.M{}
+			maps.Copy(next, p)
+			next["$each"] = elems(have)
+			return next
+		}
+	case bson.D:
+		for _, e := range p {
+			if e.Key == "$each" {
+				next := bson.M{}
+				for _, kv := range p {
+					next[kv.Key] = kv.Value
+				}
+				next["$each"] = elems(e.Value)
+				return next
+			}
+		}
+	}
+	return bson.M{"$each": []any{prev}}
 }
 
 // opDoc returns the document under op, creating it — and the update's own map —

@@ -102,6 +102,8 @@ u := good.Set(bson.M{"status": "active"}).       // $set
     Min("rank", 100).Max("bonus", 9).            // $min  $max
     Rename("old", "new").CurrentDate("seen_at"). // $rename  $currentDate
     Push("tags", "go", "db").                    // $push, with $each when >1 value
+    PushSlice("tags", -100).                     // cap the array to the last 100
+    PushSort("tags", 1).PushPosition("tags", 0). // $push's other $each modifiers
     AddToSet("tags", "go").                      // $addToSet
     Pull("tags", "old").PullAll("tags", "a", "b").
     PopFirst("queue").PopLast("queue").          // $pop: -1  /  $pop: 1

@@ -367,6 +367,7 @@ The zero value is ready to use, and every method returns it, so calls chain. `Se
 | `Inc`, `Mul`, `Min`, `Max` | `$inc`, `$mul`, `$min`, `$max` |
 | `Rename`, `CurrentDate` | `$rename`, `$currentDate` |
 | `Push`, `AddToSet` | `$push`, `$addToSet` (`$each` when there is more than one value) |
+| `PushSlice`, `PushSort`, `PushPosition` | `$push`'s `$slice`, `$sort`, `$position` modifiers |
 | `Pull`, `PullAll`, `PopFirst`, `PopLast` | `$pull`, `$pullAll`, `$pop: -1`, `$pop: 1` |
 | `Op` | anything else — `u.Op("$bit", bson.M{"flags": bson.M{"or": 4}})` |
 
@@ -377,6 +378,18 @@ name not starting with `$` is `ErrBadUpdateOp`.
 Repeated calls merge: two `Set`s share one `$set`, and two `Push`es on one field push both values,
 because MongoDB allows one entry per field per operator and overwriting would drop values silently.
 Setting one field twice keeps the later value, as an assignment does.
+
+`PushSlice`, `PushSort` and `PushPosition` set `$push`'s modifiers, in whichever order they run
+relative to `Push` itself — the server requires `$each` alongside all three, and whichever call
+reaches the field first builds it, empty if there is no `Push` yet:
+
+```go
+u := good.Push("log", entry).PushSlice("log", -100)
+// {"$push": {"log": {"$each": [entry], "$slice": -100}}}   — capped to the last 100
+```
+
+Calling one of the three again for the same field replaces the value, as `Set` replaces a value; they
+do not apply to `AddToSet`, since MongoDB has no `$slice`, `$sort` or `$position` for it.
 
 Merging reads an array a caller wrote through `Op` in whatever shape it arrived — `bson.A`, `[]any`,
 `[]string` — so pushing onto one appends rather than burying it a level deeper:
