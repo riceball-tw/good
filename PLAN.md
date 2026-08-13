@@ -61,7 +61,7 @@ is independently usable.
 | 4 | `Update` builder + write terminals | `update.go` (all), `query.go:454-544` |
 | 5 | `Count`, `Exists` | `query.go:325-365` |
 | 6 | String matching: `contains`, `starts with`, `ends with`, `like`, `regex` | `filter.go:73-117` |
-| 7 | Composition: `Raw`, `Or`, `$`-passthrough, array/meta operators | `query.go:106-129`, `filter.go:40-72` |
+| 7 | Composition: `Raw`, `AnyOf`, `$`-passthrough, array/meta operators | `query.go:106-129`, `filter.go:40-72` |
 | 8 | `Clone` (deep) | `query.go:44-56`, `filter.go:220-267` |
 | 9 | `Iter`, `Each` streaming | `query.go:367-429` |
 | 10 | `FindOneAndUpdate`, `FindOneAndDelete` | `query.go:546-594` |
@@ -152,12 +152,12 @@ The quoting operators force `$options: "i"`; `regex` stays raw, flags included.
 
 ### Slice 7 — composition
 
-**Done** — see the decisions log below. Shipped `Raw`, `Or`, the `$`-prefixed operator passthrough and the
+**Done** — see the decisions log below. Shipped `Raw`, `AnyOf`, the `$`-prefixed operator passthrough and the
 operators `all`, `size`, `exists`, `type`, `mod`, `elemMatch`/`elem match`, with `ErrEmptyOr` and
 `ErrBadExists` as the two new sentinels, and `andList` widened to every slice kind.
 
-`Or(A,B).Or(C,D)` composes as `(A∨B) ∧ (C∨D)`, pinned by name in
-`TestDoubleOrComposesRatherThanOverwriting` so a later `merge` refactor cannot lose one silently. No
+`AnyOf(A,B).AnyOf(C,D)` composes as `(A∨B) ∧ (C∨D)`, pinned by name in
+`TestDoubleAnyOfComposesRatherThanOverwriting` so a later `merge` refactor cannot lose one silently. No
 `Nor`, `Not` or `And`: `Where` already ANDs, `$not` is a field operator and so arrives through the
 passthrough, and `$nor` is one `Raw` call.
 
@@ -311,7 +311,7 @@ mixed-projection error the build-time check exists to prevent.
 on a unique key — `Where("_id", ">", last).Sort("_id").Limit(n)` — which `good` already expresses. So
 no `After()`, no page-token codec, no `{items, total, pages}` type: the recipe ships as a README section
 and an integration test that walks a collection with it. A compound cursor ("same `created_at`, bigger
-`_id`") needs `$or`, which is slice 7; note it there rather than pulling `Or` forward.
+`_id`") needs `$or`, which is slice 7; note it there rather than pulling `AnyOf` forward.
 
 **Slice 2b, `Page` requires a sort** (`ErrUnsortedPage`). The manual's warning is that skip+sort without
 a unique key gives inconsistent page boundaries; uniqueness cannot be checked from here — the package
@@ -535,24 +535,24 @@ what the server accepts and misreads, leave what it rejects to it. A named bool 
 string type is a pattern in slice 6, and the truthiness rule stays available as `Where(f, "$exists", 1)` —
 the passthrough shipping in the same slice is what makes the refusal cheap.
 
-**Slice 7, `Or` refuses no branches and an empty branch** (`ErrEmptyOr`). Upstream returns the query
+**Slice 7, `AnyOf` refuses no branches and an empty branch** (`ErrEmptyOr`). Upstream returns the query
 unchanged for `Or()`. Both shapes are what a branch list built from a request looks like when the request
 carried nothing, and neither means what it appears to: the server rejects `{"$or": []}` outright — *$or
 argument must be a non-empty array* — while `{"$or": [{}]}` returns every document, verified against
 mongo:8. So the endpoint that meant to narrow returns the whole collection, and `ErrUnfilteredWrite` cannot
 see it, because the query does have a filter. One sentinel covers both, as `ErrEmptyUpdate` covers three
-shapes, and the message names the branch: `good: Or(branch 2): or has nothing to match on`.
+shapes, and the message names the branch: `good: AnyOf(branch 2): or has nothing to match on`.
 
 **Slice 7, no `And`, `Nor` or `Not`.** `Where` already ANDs, so `And` would be a second spelling of the
 default — and a worse one, since `Raw` merges into an existing field document where `$and` cannot. `$not`
 is a *field* operator and therefore already reachable through the passthrough. `$nor` is
-`Raw(bson.M{"$nor": ...})`. What `Or` earns that these do not is the `[]bson.M` → `[]any` conversion loop
+`Raw(bson.M{"$nor": ...})`. What `AnyOf` earns that these do not is the `[]bson.M` → `[]any` conversion loop
 (README bug #5) on the composer people actually reach for; `$nor` is rare enough that spelling it out is
 the honest cost. Same reasoning as slice 5's refusal of `CountAll` and `EstimatedCount`.
 
 **Slice 7, `Raw` merges every key and merges them in sorted order.** Merging rather than replacing is the
 point — a `Raw` on a field the query already has a condition on keeps both, exactly as a second `Where`
-would — and it is what makes `Or` composable, since `Or` is `Raw` with one key. The sorted iteration is for
+would — and it is what makes `AnyOf` composable, since `AnyOf` is `Raw` with one key. The sorted iteration is for
 determinism: two keys that both fall to `$and` would otherwise land there in Go's map order, which differs
 run to run, so no test could assert on the filter and no two log lines would agree. That is the same
 property slice 12 needs for `String()`. Nothing inside a `Raw` is checked, including the blank and
@@ -569,7 +569,7 @@ the second half: appending in place would write a branch of this query into an a
 allocation per `$and` append on a filter with single-digit branches. Both halves have a test that fails
 without them.
 
-**Slice 7, note for slice 8.** `Raw` and `Or` put branch lists in the filter — `[]any` of `bson.M`, and
+**Slice 7, note for slice 8.** `Raw` and `AnyOf` put branch lists in the filter — `[]any` of `bson.M`, and
 whatever shape a caller handed to `Raw` — so `deepCopy` must walk `$and`/`$or` branches, not just nested
 operator documents. The plan's slice 8 list already names `bson.A` and `[]bson.M`; this is why they matter.
 

@@ -1230,12 +1230,12 @@ func TestIntegrationAMisspeltDollarOperatorIsTheServersError(t *testing.T) {
 	t.Logf("server says: %v", err)
 }
 
-func TestIntegrationOrRunsAndBothOrsAreInForce(t *testing.T) {
+func TestIntegrationAnyOfRunsAndBothAnyOfsAreInForce(t *testing.T) {
 	ctx := context.Background()
 	c := users(t)
 	seed(t, c)
 
-	got, err := c.Query().Or(
+	got, err := c.Query().AnyOf(
 		bson.M{"name": "Ada"},
 		bson.M{"name": "Bob"},
 	).Sort("name").All(ctx)
@@ -1244,11 +1244,11 @@ func TestIntegrationOrRunsAndBothOrsAreInForce(t *testing.T) {
 	}
 	eq(t, names(got), []string{"Ada", "Bob"})
 
-	// (Ada or Bob) and (Ada or Cleo) is Ada. The second Or is under $and, and the
-	// server applies both — an overwriting Or would answer Ada and Cleo.
+	// (Ada or Bob) and (Ada or Cleo) is Ada. The second AnyOf is under $and, and
+	// the server applies both — an overwriting AnyOf would answer Ada and Cleo.
 	got, err = c.Query().
-		Or(bson.M{"name": "Ada"}, bson.M{"name": "Bob"}).
-		Or(bson.M{"name": "Ada"}, bson.M{"name": "Cleo"}).
+		AnyOf(bson.M{"name": "Ada"}, bson.M{"name": "Bob"}).
+		AnyOf(bson.M{"name": "Ada"}, bson.M{"name": "Cleo"}).
 		Sort("name").All(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -1256,7 +1256,7 @@ func TestIntegrationOrRunsAndBothOrsAreInForce(t *testing.T) {
 	eq(t, names(got), []string{"Ada"})
 }
 
-func TestIntegrationAnEmptyOrIsRefusedForAReason(t *testing.T) {
+func TestIntegrationAnEmptyAnyOfIsRefusedForAReason(t *testing.T) {
 	ctx := context.Background()
 	c := users(t)
 	seed(t, c)
@@ -1325,7 +1325,7 @@ func TestIntegrationCompoundCursorPageWalksEveryDocumentOnce(t *testing.T) {
 	// Ages repeat, so age alone cannot be a cursor: a page boundary inside a run
 	// of ties would either repeat a document or skip one. _id breaks the tie, and
 	// the two cases — a smaller age, or the same age and a bigger id — are what
-	// Or is for.
+	// AnyOf is for.
 	if _, err := c.InsertAll(ctx, []User{
 		{Name: "Ada", Age: 30}, {Name: "Bob", Age: 30},
 		{Name: "Cleo", Age: 20}, {Name: "Dan", Age: 40},
@@ -1339,7 +1339,7 @@ func TestIntegrationCompoundCursorPageWalksEveryDocumentOnce(t *testing.T) {
 	for {
 		q := c.Query().Sort("-age", "_id").Limit(2)
 		if last != nil {
-			q = q.Or(
+			q = q.AnyOf(
 				bson.M{"age": bson.M{"$lt": last.Age}},
 				bson.M{"age": last.Age, "_id": bson.M{"$gt": last.ID}},
 			)

@@ -704,8 +704,8 @@ func TestRawMergesKeysInSortedOrder(t *testing.T) {
 	}
 }
 
-func TestOrJoinsBranchesAndTheRestWithAnd(t *testing.T) {
-	built := q().Where("status", "=", "active").Or(
+func TestAnyOfJoinsBranchesAndTheRestWithAnd(t *testing.T) {
+	built := q().Where("status", "=", "active").AnyOf(
 		bson.M{"role": "admin"},
 		bson.M{"role": "owner"},
 	)
@@ -715,14 +715,14 @@ func TestOrJoinsBranchesAndTheRestWithAnd(t *testing.T) {
 	})
 }
 
-// Or twice must mean (A or B) and (C or D). It works because $or cannot be
+// AnyOf twice must mean (A or B) and (C or D). It works because $or cannot be
 // merged into itself, so merge puts the second under $and — which is why this
-// test names the behaviour: a change to merge must not quietly turn two Ors into
-// one.
-func TestDoubleOrComposesRatherThanOverwriting(t *testing.T) {
+// test names the behaviour: a change to merge must not quietly turn two AnyOfs
+// into one.
+func TestDoubleAnyOfComposesRatherThanOverwriting(t *testing.T) {
 	built := q().
-		Or(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
-		Or(bson.M{"region": "eu"}, bson.M{"region": "us"})
+		AnyOf(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
+		AnyOf(bson.M{"region": "eu"}, bson.M{"region": "us"})
 
 	eq(t, built.Filter(), bson.M{
 		"$or": []any{bson.M{"role": "admin"}, bson.M{"role": "owner"}},
@@ -733,7 +733,7 @@ func TestDoubleOrComposesRatherThanOverwriting(t *testing.T) {
 	})
 }
 
-func TestOrNeedsABranchWithAConditionInIt(t *testing.T) {
+func TestAnyOfNeedsABranchWithAConditionInIt(t *testing.T) {
 	// An empty branch list is a server error; an empty branch matches every
 	// document. Both are a list built from a request that carried nothing.
 	for _, tt := range []struct {
@@ -746,7 +746,7 @@ func TestOrNeedsABranchWithAConditionInIt(t *testing.T) {
 		{"a nil branch", []bson.M{nil}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			built := q().Where("status", "=", "active").Or(tt.or...)
+			built := q().Where("status", "=", "active").AnyOf(tt.or...)
 			if !errors.Is(built.Err(), good.ErrEmptyOr) {
 				t.Fatalf("want ErrEmptyOr, got %v", built.Err())
 			}
@@ -756,17 +756,17 @@ func TestOrNeedsABranchWithAConditionInIt(t *testing.T) {
 	}
 
 	// The message names the branch, as Page names its arguments.
-	msg := q().Or(bson.M{"role": "admin"}, bson.M{}).Err().Error()
+	msg := q().AnyOf(bson.M{"role": "admin"}, bson.M{}).Err().Error()
 	if !strings.Contains(msg, "branch 2") {
 		t.Errorf("message should name the branch: %q", msg)
 	}
 }
 
-func TestOrBranchesAreNotChecked(t *testing.T) {
+func TestAnyOfBranchesAreNotChecked(t *testing.T) {
 	// A branch is Raw's hatch one branch at a time, so another query's filter is
 	// a branch and nothing inside one is refused.
 	other := q().Where("age", ">", 18).Filter()
-	built := q().Or(other, bson.M{"$expr": 1})
+	built := q().AnyOf(other, bson.M{"$expr": 1})
 	if err := built.Err(); err != nil {
 		t.Fatalf("branches are not checked: %v", err)
 	}
@@ -774,6 +774,382 @@ func TestOrBranchesAreNotChecked(t *testing.T) {
 		bson.M{"age": bson.M{"$gt": 18}},
 		bson.M{"$expr": 1},
 	}})
+}
+
+// ---------------------------------------------------------------------------
+// OrWhere and the grouping closures
+// ---------------------------------------------------------------------------
+
+func TestOrWhereIsTheAlternativeToEverythingSoFar(t *testing.T) {
+	built := q().Where("name", "contains", "bo").OrWhere("email", "contains", "bo")
+	eq(t, built.Filter(), bson.M{"$or": []any{
+		bson.M{"name": bson.M{"$regex": "bo", "$options": "i"}},
+		bson.M{"email": bson.M{"$regex": "bo", "$options": "i"}},
+	}})
+}
+
+func TestOrWhereGoesThroughWheresOwnChecks(t *testing.T) {
+	// The reason to have it at all: a hand-written AnyOf branch gets none of the
+	// operator table, the quoting or the field-name refusals.
+	for _, tt := range []struct {
+		name string
+		or   func() *good.Query[User]
+		want error
+	}{
+		{
+			"an unknown operator",
+			func() *good.Query[User] { return q().Where("a", "=", 1).OrWhere("age", "bogus", 1) },
+			good.ErrBadOperator,
+		},
+		{
+			"a blank field",
+			func() *good.Query[User] { return q().Where("a", "=", 1).OrWhere("  ", "=", 1) },
+			good.ErrEmptyField,
+		},
+		{
+			"a reserved field",
+			func() *good.Query[User] { return q().Where("a", "=", 1).OrWhere("$or", "=", 1) },
+			good.ErrReservedField,
+		},
+		{
+			"a pattern that is not a string",
+			func() *good.Query[User] { return q().Where("a", "=", 1).OrWhere("name", "contains", 3) },
+			good.ErrBadPattern,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			built := tt.or()
+			if !errors.Is(built.Err(), tt.want) {
+				t.Fatalf("want %v, got %v", tt.want, built.Err())
+			}
+			// A rejected condition must not reach the filter, and must not have
+			// restructured it either.
+			eq(t, built.Filter(), bson.M{"a": 1})
+
+			// The message names OrWhere, since that is the call to fix.
+			msg := built.Err().Error()
+			if !strings.Contains(msg, "OrWhere(") {
+				t.Errorf("message should name the call: %q", msg)
+			}
+			if strings.Count(msg, "good: ") != 1 {
+				t.Errorf("package name repeated: %q", msg)
+			}
+		})
+	}
+}
+
+func TestWhereAfterOrWhereAndsWithTheWholeAlternative(t *testing.T) {
+	// Documented contract, and the one place this builder does not read like SQL:
+	// there AND binds tighter and this would be a OR (b AND c). Where means "and
+	// the rest of the query" in every other line of a chain, and an OrWhere going
+	// past earlier does not suspend that.
+	built := q().Where("a", "=", 1).OrWhere("b", "=", 2).Where("c", "=", 3)
+	eq(t, built.Filter(), bson.M{
+		"$or": []any{bson.M{"a": 1}, bson.M{"b": 2}},
+		"c":   3,
+	})
+}
+
+func TestSecondOrWhereNests(t *testing.T) {
+	// a OR b OR c, in the shape that says which call put each branch there.
+	// Nothing is flattened for looks.
+	built := q().Where("a", "=", 1).OrWhere("b", "=", 2).OrWhere("c", "=", 3)
+	eq(t, built.Filter(), bson.M{"$or": []any{
+		bson.M{"$or": []any{bson.M{"a": 1}, bson.M{"b": 2}}},
+		bson.M{"c": 3},
+	}})
+}
+
+func TestOrWhereNeedsSomethingToBeAnAlternativeTo(t *testing.T) {
+	// {"$or": [{}, {...}]} matches every document, so a first condition spelled
+	// OrWhere would widen to the whole collection rather than narrow.
+	built := q().OrWhere("b", "=", 2)
+	if !errors.Is(built.Err(), good.ErrEmptyOr) {
+		t.Fatalf("want ErrEmptyOr, got %v", built.Err())
+	}
+	eq(t, built.Filter(), bson.M{})
+}
+
+func TestOrWhereKeepsTheQueryOwnMap(t *testing.T) {
+	// Documented contract: Filter is the query's own map. OrWhere moves the
+	// conditions into a branch, so it empties and refills that same map rather
+	// than putting a new one in its place.
+	built := q().Where("a", "=", 1)
+	held := built.Filter()
+	built.OrWhere("b", "=", 2)
+
+	if !reflect.DeepEqual(held, built.Filter()) {
+		t.Fatal("a filter taken before OrWhere is no longer the query's")
+	}
+	eq(t, held, bson.M{"$or": []any{bson.M{"a": 1}, bson.M{"b": 2}}})
+}
+
+func TestWhereGroupIsOneBranchJoinedWithAnd(t *testing.T) {
+	built := q().Where("status", "=", "active").
+		WhereGroup(func(g *good.Query[User]) {
+			g.Where("name", "contains", "bo").OrWhere("email", "contains", "bo")
+		})
+
+	eq(t, built.Filter(), bson.M{
+		"status": "active",
+		"$or": []any{
+			bson.M{"name": bson.M{"$regex": "bo", "$options": "i"}},
+			bson.M{"email": bson.M{"$regex": "bo", "$options": "i"}},
+		},
+	})
+}
+
+func TestOrWhereGroupIsTheAlternativeToEverythingSoFar(t *testing.T) {
+	built := q().Where("owner_id", "=", 7).
+		OrWhereGroup(func(g *good.Query[User]) {
+			g.Where("role", "=", "admin").Where("team", "=", "x")
+		})
+
+	eq(t, built.Filter(), bson.M{"$or": []any{
+		bson.M{"owner_id": 7},
+		bson.M{"role": "admin", "team": "x"},
+	}})
+}
+
+func TestGroupsNest(t *testing.T) {
+	// active AND (owner OR (admin AND team)). A group's query is a query, so the
+	// closure inside the closure needs nothing new.
+	built := q().Where("status", "=", "active").
+		WhereGroup(func(g *good.Query[User]) {
+			g.Where("owner_id", "=", 7).
+				OrWhereGroup(func(g2 *good.Query[User]) {
+					g2.Where("role", "=", "admin").Where("team", "=", "x")
+				})
+		})
+
+	eq(t, built.Filter(), bson.M{
+		"status": "active",
+		"$or": []any{
+			bson.M{"owner_id": 7},
+			bson.M{"role": "admin", "team": "x"},
+		},
+	})
+}
+
+func TestAGroupIsMergedIntoTheParentRatherThanReplacingAnything(t *testing.T) {
+	// The group is folded in key by key, so merge's rule holds across the
+	// boundary: a field the parent already has keeps both conditions, and a
+	// second $or cannot share the key so it goes under $and.
+	t.Run("a field the parent already has", func(t *testing.T) {
+		built := q().Where("age", ">", 18).
+			WhereGroup(func(g *good.Query[User]) { g.Where("age", ">", 21) })
+		eq(t, built.Filter(), bson.M{
+			"age":  bson.M{"$gt": 18},
+			"$and": []any{bson.M{"age": bson.M{"$gt": 21}}},
+		})
+	})
+
+	t.Run("a compatible operator on the same field", func(t *testing.T) {
+		built := q().Where("age", ">=", 18).
+			WhereGroup(func(g *good.Query[User]) { g.Where("age", "<", 65) })
+		eq(t, built.Filter(), bson.M{"age": bson.M{"$gte": 18, "$lt": 65}})
+	})
+
+	t.Run("an or beside an or", func(t *testing.T) {
+		built := q().AnyOf(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
+			WhereGroup(func(g *good.Query[User]) {
+				g.Where("region", "=", "eu").OrWhere("region", "=", "us")
+			})
+		eq(t, built.Filter(), bson.M{
+			"$or": []any{bson.M{"role": "admin"}, bson.M{"role": "owner"}},
+			"$and": []any{bson.M{"$or": []any{
+				bson.M{"region": "eu"},
+				bson.M{"region": "us"},
+			}}},
+		})
+	})
+}
+
+func TestAnErrorInsideAGroupSurfacesOnTheParent(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		build func() *good.Query[User]
+	}{
+		{
+			"WhereGroup",
+			func() *good.Query[User] {
+				return q().Where("status", "=", "active").
+					WhereGroup(func(g *good.Query[User]) { g.Where("age", "bogus", 1) })
+			},
+		},
+		{
+			"OrWhereGroup",
+			func() *good.Query[User] {
+				return q().Where("status", "=", "active").
+					OrWhereGroup(func(g *good.Query[User]) { g.Where("age", "bogus", 1) })
+			},
+		},
+		{
+			"a group inside a group",
+			func() *good.Query[User] {
+				return q().Where("status", "=", "active").
+					WhereGroup(func(g *good.Query[User]) {
+						g.WhereGroup(func(g2 *good.Query[User]) { g2.Where("age", "bogus", 1) })
+					})
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			built := tt.build()
+			if !errors.Is(built.Err(), good.ErrBadOperator) {
+				t.Fatalf("want ErrBadOperator, got %v", built.Err())
+			}
+			// The group contributed nothing, and the terminal reports it too.
+			eq(t, built.Filter(), bson.M{"status": "active"})
+			if _, err := built.All(context.Background()); !errors.Is(err, good.ErrBadOperator) {
+				t.Errorf("All: want ErrBadOperator, got %v", err)
+			}
+
+			// It names the call inside the closure, since that is the one to fix,
+			// and is still wrapped with the package name once.
+			msg := built.Err().Error()
+			if !strings.Contains(msg, `Where("age", "bogus")`) {
+				t.Errorf("message should name the failing call: %q", msg)
+			}
+			if strings.Count(msg, "good: ") != 1 {
+				t.Errorf("package name repeated: %q", msg)
+			}
+		})
+	}
+}
+
+func TestAnEmptyWhereGroupAddsNothing(t *testing.T) {
+	// An AND with nothing in it leaves the query as it was: unlike an empty OR
+	// branch, it cannot widen anything, so there is nothing to refuse.
+	built := q().Where("status", "=", "active").
+		WhereGroup(func(g *good.Query[User]) {})
+
+	if err := built.Err(); err != nil {
+		t.Fatalf("an empty group is not an error: %v", err)
+	}
+	eq(t, built.Filter(), bson.M{"status": "active"})
+
+	// And a query left with no filter at all is still refused at a write.
+	empty := q().WhereGroup(func(g *good.Query[User]) {})
+	if err := empty.Err(); err != nil {
+		t.Fatalf("an empty group is not an error: %v", err)
+	}
+	eq(t, empty.Filter(), bson.M{})
+	if _, err := empty.Delete(context.Background()); !errors.Is(err, good.ErrUnfilteredWrite) {
+		t.Errorf("want ErrUnfilteredWrite, got %v", err)
+	}
+}
+
+func TestOrWhereGroupNeedsAConditionOnBothSides(t *testing.T) {
+	// Either way round it would build {"$or": [{}, ...]}, which the server
+	// answers with the whole collection — the query meant to widen a little
+	// widens to everything. A group built from a request that carried nothing is
+	// exactly how that happens.
+	t.Run("a group that built nothing", func(t *testing.T) {
+		built := q().Where("status", "=", "active").
+			OrWhereGroup(func(g *good.Query[User]) {})
+		if !errors.Is(built.Err(), good.ErrEmptyOr) {
+			t.Fatalf("want ErrEmptyOr, got %v", built.Err())
+		}
+		eq(t, built.Filter(), bson.M{"status": "active"})
+	})
+
+	t.Run("a query with nothing to be an alternative to", func(t *testing.T) {
+		built := q().OrWhereGroup(func(g *good.Query[User]) { g.Where("role", "=", "admin") })
+		if !errors.Is(built.Err(), good.ErrEmptyOr) {
+			t.Fatalf("want ErrEmptyOr, got %v", built.Err())
+		}
+		eq(t, built.Filter(), bson.M{})
+	})
+}
+
+func TestAGroupBuildsConditionsAndNothingElse(t *testing.T) {
+	// A group becomes a filter, so a sort, a projection or a paging call inside
+	// the closure has nowhere to go. Ignoring one is the silent drop this package
+	// refuses, the same way a write refuses a skip it cannot carry.
+	for _, tt := range []struct {
+		name  string
+		group func(g *good.Query[User])
+	}{
+		{"a nil closure", nil},
+		{"Sort", func(g *good.Query[User]) { g.Where("a", "=", 1).Sort("-age") }},
+		{"Select", func(g *good.Query[User]) { g.Where("a", "=", 1).Select("name") }},
+		{"Omit", func(g *good.Query[User]) { g.Where("a", "=", 1).Omit("name") }},
+		{"Skip", func(g *good.Query[User]) { g.Where("a", "=", 1).Skip(10) }},
+		{"Limit", func(g *good.Query[User]) { g.Where("a", "=", 1).Limit(10) }},
+		{"Page", func(g *good.Query[User]) { g.Where("a", "=", 1).Page(2, 20) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, call := range []struct {
+				name  string
+				build func(func(g *good.Query[User])) *good.Query[User]
+			}{
+				{"WhereGroup", func(fn func(g *good.Query[User])) *good.Query[User] {
+					return q().Where("status", "=", "active").WhereGroup(fn)
+				}},
+				{"OrWhereGroup", func(fn func(g *good.Query[User])) *good.Query[User] {
+					return q().Where("status", "=", "active").OrWhereGroup(fn)
+				}},
+			} {
+				built := call.build(tt.group)
+				if !errors.Is(built.Err(), good.ErrBadGroup) {
+					t.Fatalf("%s: want ErrBadGroup, got %v", call.name, built.Err())
+				}
+				// Nothing the closure did reached the query, conditions included.
+				eq(t, built.Filter(), bson.M{"status": "active"})
+
+				msg := built.Err().Error()
+				if !strings.Contains(msg, call.name) {
+					t.Errorf("%s: message should name the call: %q", call.name, msg)
+				}
+				if strings.Count(msg, "good: ") != 1 {
+					t.Errorf("%s: package name repeated: %q", call.name, msg)
+				}
+			}
+		})
+	}
+
+	// The message names what the group set, so the line to move is findable.
+	msg := q().Where("a", "=", 1).
+		WhereGroup(func(g *good.Query[User]) { g.Sort("-age") }).
+		Err().Error()
+	if !strings.Contains(msg, "Sort inside a group") {
+		t.Errorf("message should name what the group set: %q", msg)
+	}
+}
+
+func TestAGroupQueryIsAQueryAndCarriesNoCollection(t *testing.T) {
+	// The closure gets a full builder — Raw, AnyOf and ID work in a group as they
+	// do outside one — and it has no collection, since building conditions never
+	// touches the server.
+	built := q().WhereGroup(func(g *good.Query[User]) {
+		g.Raw(bson.M{"$expr": 1}).
+			AnyOf(bson.M{"role": "admin"}, bson.M{"role": "owner"})
+
+		if _, err := g.All(context.Background()); !errors.Is(err, good.ErrNoCollection) {
+			t.Errorf("a group query should have no collection, got %v", err)
+		}
+	})
+
+	eq(t, built.Filter(), bson.M{
+		"$expr": 1,
+		"$or":   []any{bson.M{"role": "admin"}, bson.M{"role": "owner"}},
+	})
+}
+
+func TestGroupsAreMutableLikeAnyOtherStep(t *testing.T) {
+	// Documented contract: chaining mutates and returns the same query.
+	base := q().Where("a", "=", 1)
+	same := base.WhereGroup(func(g *good.Query[User]) { g.Where("b", "=", 2) })
+	if base != same {
+		t.Fatal("WhereGroup should return the same query")
+	}
+	if base != base.OrWhereGroup(func(g *good.Query[User]) { g.Where("c", "=", 3) }) {
+		t.Fatal("OrWhereGroup should return the same query")
+	}
+	if base != base.OrWhere("d", "=", 4) {
+		t.Fatal("OrWhere should return the same query")
+	}
 }
 
 func TestAnAndFromRawKeepsEveryBranchWhenSomethingLaterCollides(t *testing.T) {

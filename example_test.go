@@ -344,11 +344,11 @@ func ExampleQuery_Raw_merges() {
 	// Output: {"age":{"$gte":18,"$lt":65}}
 }
 
-// Or matches any one of the given filters, joined to the rest with AND.
-func ExampleQuery_Or() {
+// AnyOf matches any one of the given filters, joined to the rest with AND.
+func ExampleQuery_AnyOf() {
 	q := good.NewQuery[User]().
 		Where("status", "=", "active").
-		Or(bson.M{"role": "admin"}, bson.M{"role": "owner"})
+		AnyOf(bson.M{"role": "admin"}, bson.M{"role": "owner"})
 
 	fmt.Println(show(q.Filter()))
 	// Output: {"$or":[{"role":"admin"},{"role":"owner"}],"status":"active"}
@@ -356,23 +356,23 @@ func ExampleQuery_Or() {
 
 // Called twice it composes rather than overwriting: the second $or goes under
 // $and, so the query means (admin or owner) and (eu or us).
-func ExampleQuery_Or_twice() {
+func ExampleQuery_AnyOf_twice() {
 	q := good.NewQuery[User]().
-		Or(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
-		Or(bson.M{"region": "eu"}, bson.M{"region": "us"})
+		AnyOf(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
+		AnyOf(bson.M{"region": "eu"}, bson.M{"region": "us"})
 
 	fmt.Println(show(q.Filter()))
 	// Output: {"$and":[{"$or":[{"region":"eu"},{"region":"us"}]}],"$or":[{"role":"admin"},{"role":"owner"}]}
 }
 
 // A compound cursor page: the sort key is not unique, so _id breaks the tie and
-// the two cases have to be an OR. Single-key cursor paging needs no Or —
+// the two cases have to be an OR. Single-key cursor paging needs no AnyOf —
 // Where("_id", ">", last).Sort("_id").Limit(n) is the whole recipe.
-func ExampleQuery_Or_cursorPage() {
+func ExampleQuery_AnyOf_cursorPage() {
 	lastAt, lastID := "2026-08-01", "507f1f77bcf86cd799439011"
 
 	q := good.NewQuery[User]().
-		Or(
+		AnyOf(
 			bson.M{"created_at": bson.M{"$lt": lastAt}},
 			bson.M{"created_at": lastAt, "_id": bson.M{"$gt": lastID}},
 		).
@@ -386,13 +386,111 @@ func ExampleQuery_Or_cursorPage() {
 // An empty branch is refused. The server rejects an empty $or outright, and a
 // branch of {} matches every document, so a query meant to narrow would return
 // the whole collection.
-func ExampleQuery_Or_empty() {
-	q := good.NewQuery[User]().Or(bson.M{"role": "admin"}, bson.M{})
+func ExampleQuery_AnyOf_empty() {
+	q := good.NewQuery[User]().AnyOf(bson.M{"role": "admin"}, bson.M{})
 
 	fmt.Println(q.Err())
 	fmt.Println(errors.Is(q.Err(), good.ErrEmptyOr))
 	// Output:
-	// good: Or(branch 2): or has nothing to match on
+	// good: AnyOf(branch 2): or has nothing to match on
+	// true
+}
+
+// OrWhere joins its condition to everything built so far with OR, and takes the
+// same road through Where's operator table — so the pattern is quoted here too.
+func ExampleQuery_OrWhere() {
+	q := good.NewQuery[User]().
+		Where("name", "contains", "bo").
+		OrWhere("email", "contains", "bo")
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$or":[{"name":{"$options":"i","$regex":"bo"}},{"email":{"$options":"i","$regex":"bo"}}]}
+}
+
+// Everything after an OrWhere is ANDed with the whole alternative, so a chain
+// reads left to right: (a or b) and c. SQL binds AND tighter and would read the
+// same line as a or (b and c) — WhereGroup is how that one is written here.
+func ExampleQuery_OrWhere_precedence() {
+	q := good.NewQuery[User]().
+		Where("a", "=", 1).
+		OrWhere("b", "=", 2).
+		Where("c", "=", 3)
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$or":[{"a":1},{"b":2}],"c":3}
+}
+
+// WhereGroup builds one bracketed branch in a closure and ANDs it in. The query
+// the closure gets is an ordinary one, so the operator table, the quoting and
+// the field-name checks all work inside a group.
+func ExampleQuery_WhereGroup() {
+	term := "bo"
+
+	q := good.NewQuery[User]().
+		Where("status", "=", "active").
+		WhereGroup(func(g *good.Query[User]) {
+			g.Where("name", "contains", term).OrWhere("email", "contains", term)
+		})
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$or":[{"name":{"$options":"i","$regex":"bo"}},{"email":{"$options":"i","$regex":"bo"}}],"status":"active"}
+}
+
+// OrWhereGroup makes the branch the alternative to everything built so far:
+// owner, or an admin of the team.
+func ExampleQuery_OrWhereGroup() {
+	q := good.NewQuery[User]().
+		Where("owner_id", "=", "u1").
+		OrWhereGroup(func(g *good.Query[User]) {
+			g.Where("role", "=", "admin").Where("team", "=", "core")
+		})
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$or":[{"owner_id":"u1"},{"role":"admin","team":"core"}]}
+}
+
+// A group's query is a query, so groups nest: active and (owner or (admin and
+// team)).
+func ExampleQuery_WhereGroup_nested() {
+	q := good.NewQuery[User]().
+		Where("status", "=", "active").
+		WhereGroup(func(g *good.Query[User]) {
+			g.Where("owner_id", "=", "u1").
+				OrWhereGroup(func(g2 *good.Query[User]) {
+					g2.Where("role", "=", "admin").Where("team", "=", "core")
+				})
+		})
+
+	fmt.Println(show(q.Filter()))
+	// Output: {"$or":[{"owner_id":"u1"},{"role":"admin","team":"core"}],"status":"active"}
+}
+
+// An error made inside the closure is recorded on the query outside it, and
+// names the call that was wrong rather than the group.
+func ExampleQuery_WhereGroup_error() {
+	q := good.NewQuery[User]().
+		Where("status", "=", "active").
+		WhereGroup(func(g *good.Query[User]) { g.Where("age", "bogus", 1) })
+
+	fmt.Println(q.Err())
+	fmt.Println(show(q.Filter()))
+	// Output:
+	// good: Where("age", "bogus"): unknown operator "bogus"
+	// {"status":"active"}
+}
+
+// A group that built no condition is nothing to be an alternative to, and
+// {"$or": [{}, ...]} matches every document — so OrWhereGroup refuses it, where
+// WhereGroup simply has nothing to add.
+func ExampleQuery_OrWhereGroup_empty() {
+	q := good.NewQuery[User]().
+		Where("status", "=", "active").
+		OrWhereGroup(func(g *good.Query[User]) {})
+
+	fmt.Println(q.Err())
+	fmt.Println(errors.Is(q.Err(), good.ErrEmptyOr))
+	// Output:
+	// good: OrWhereGroup: the group built no condition: or has nothing to match on
 	// true
 }
 

@@ -161,7 +161,7 @@ func main() {
 	fmt.Println("ID(hex):", byID.Name)
 
 	// ---------------------------------------------------------------------
-	section("Raw and Or")
+	section("Raw and AnyOf")
 	// ---------------------------------------------------------------------
 	// raw driver: rawColl.Find(ctx, bson.M{"$nor": []any{bson.M{"status": "banned"}}})
 	raw, err := users.Query().Raw(bson.M{"$nor": []any{bson.M{"status": "banned"}}}).All(ctx)
@@ -172,12 +172,12 @@ func main() {
 	//                 bson.M{"status": "trial"},
 	//                 bson.M{"score": bson.M{"$gt": 90}},
 	//             }})
-	orRes, err := users.Query().Or(
+	orRes, err := users.Query().AnyOf(
 		bson.M{"status": "trial"},
 		bson.M{"score": bson.M{"$gt": 90}},
 	).All(ctx)
 	must(err)
-	fmt.Println("Or(trial, score>90):", names(orRes))
+	fmt.Println("AnyOf(trial, score>90):", names(orRes))
 
 	// ---------------------------------------------------------------------
 	section("Select, Omit, Projection")

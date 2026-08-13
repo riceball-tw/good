@@ -36,13 +36,30 @@ var (
 	// too.
 	ErrBadPattern = errors.New("string operator needs a string")
 
-	// ErrEmptyOr means [Query.Or] was given no filters, or one with nothing in
+	// ErrEmptyOr means [Query.AnyOf] was given no filters, or one with nothing in
 	// it. Both are what a branch list built from a request looks like when the
 	// request carried nothing, and neither says what it appears to: the server
 	// rejects an empty $or outright, while a branch of {} matches every document,
 	// so a query meant to narrow returns the whole collection — and it still
 	// counts as filtered for [ErrUnfilteredWrite].
+	//
+	// It is also what [Query.OrWhere] and [Query.OrWhereGroup] report when there
+	// is nothing for their alternative to be an alternative to: a query with no
+	// condition in it yet, or a group closure that built none. Both would produce
+	// an $or with an empty branch, which is the same everything-matches filter.
 	ErrEmptyOr = errors.New("or has nothing to match on")
+
+	// ErrBadGroup means the closure given to [Query.WhereGroup] or
+	// [Query.OrWhereGroup] was not one this package can use: it was nil, or the
+	// group it built carried something other than conditions — a [Query.Sort], a
+	// [Query.Select], a [Query.Omit], a [Query.Skip], a [Query.Limit] or a
+	// [Query.Page].
+	//
+	// A group is folded into its parent as a filter and nothing else, so there is
+	// nowhere for those to go. Ignoring them is the silent drop this package
+	// refuses, in the same way a write refuses a skip it cannot carry: set them on
+	// the query that runs, outside the closure.
+	ErrBadGroup = errors.New("group must be a function that only builds conditions")
 
 	// ErrEmptyField means a field name was blank. MongoDB accepts "" as a field
 	// name, so without this check the server would take the query and match

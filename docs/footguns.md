@@ -48,8 +48,8 @@ filter["$or"] = []any{bson.M{"owner": me}, bson.M{"shared": true}}   // what I m
 filter["$or"] = []any{bson.M{"name": t}, bson.M{"email": t}}         // what I searched for
 // one key → permission clause gone, tenant-wide search, still looks filtered
 
-q.Or(bson.M{"owner": me}, bson.M{"shared": true}).
-  Or(bson.M{"name": t}, bson.M{"email": t})
+q.AnyOf(bson.M{"owner": me}, bson.M{"shared": true}).
+  AnyOf(bson.M{"name": t}, bson.M{"email": t})
 // (owner or shared) and (name or email) — both in force
 ```
 

@@ -168,18 +168,83 @@ func (q *Query[T]) check() error {
 // is [ErrReservedField]: those belong to the query language, and "$and" is
 // where this package puts conditions that cannot share a field document.
 func (q *Query[T]) Where(field, op string, value any) *Query[T] {
-	if strings.TrimSpace(field) == "" {
-		return q.fail(fmt.Errorf("good: Where(op %q): %w", op, ErrEmptyField))
-	}
-	if strings.HasPrefix(field, "$") {
-		return q.fail(fmt.Errorf("good: Where(%q, %q): %w", field, op, ErrReservedField))
-	}
-	v, err := cond(op, value)
+	v, err := whereCond("Where", field, op, value)
 	if err != nil {
-		return q.fail(fmt.Errorf("good: Where(%q, %q): %w", field, op, err))
+		return q.fail(err)
 	}
 	merge(q.filter, field, v)
 	return q
+}
+
+// whereCond checks a field name and builds the value that goes under it, naming
+// the call that was given them. [Query.Where] and [Query.OrWhere] differ only in
+// where the result is put, so they must not differ in what they accept.
+func whereCond(call, field, op string, value any) (any, error) {
+	if strings.TrimSpace(field) == "" {
+		return nil, fmt.Errorf("good: %s(op %q): %w", call, op, ErrEmptyField)
+	}
+	if strings.HasPrefix(field, "$") {
+		return nil, fmt.Errorf("good: %s(%q, %q): %w", call, field, op, ErrReservedField)
+	}
+	v, err := cond(op, value)
+	if err != nil {
+		return nil, fmt.Errorf("good: %s(%q, %q): %w", call, field, op, err)
+	}
+	return v, nil
+}
+
+// OrWhere adds a condition joined to everything built so far with OR, where
+// [Query.Where] would have joined it with AND:
+//
+//	q.Where("name", "contains", term).OrWhere("email", "contains", term)
+//	// {"$or": [
+//	//     {"name":  {"$regex": "term", "$options": "i"}},
+//	//     {"email": {"$regex": "term", "$options": "i"}},
+//	// ]}
+//
+// The field, the operator and the value take exactly the road they take in
+// [Query.Where] — the operator table, the quoted string operators, the refusal
+// of a blank or $-prefixed field name — which is what it has over writing the
+// same branch by hand for [Query.AnyOf].
+//
+// It is not [Query.AnyOf] under another name. AnyOf joins its branches to each
+// other and the result to the query with AND, so it narrows; OrWhere widens, by
+// making everything the query already has one side of the alternative:
+//
+//	q.Where("a", "=", 1).AnyOf(bson.M{"b": 2}, bson.M{"c": 3})  // a AND (b OR c)
+//	q.Where("a", "=", 1).OrWhere("b", "=", 2)                   // a OR b
+//
+// Everything that comes after is ANDed with the whole of it, so the two together
+// read left to right rather than by SQL's precedence:
+//
+//	q.Where("a", "=", 1).OrWhere("b", "=", 2).Where("c", "=", 3)
+//	// (a = 1 OR b = 2) AND c = 3, not a = 1 OR (b = 2 AND c = 3)
+//
+// SQL binds AND tighter than OR and would read that as the second. This builder
+// has no precedence to bind with, and [Query.Where] means "and the rest of the
+// query" in every other line of a chain; suspending that rule because an OrWhere
+// went past earlier is the kind of thing you would have to remember. Write the
+// branch you mean with [Query.WhereGroup], where the parentheses are the closure:
+//
+//	q.Where("a", "=", 1).OrWhereGroup(func(g *good.Query[User]) {
+//		g.Where("b", "=", 2).Where("c", "=", 3)
+//	})
+//	// a = 1 OR (b = 2 AND c = 3)
+//
+// Called again it nests — {"$or": [{"$or": [a, b]}, c]} — which is a OR b OR c,
+// and is how a second [Query.AnyOf] composes too. Nothing is rewritten to look
+// tidier: the shape says which call put each branch there.
+//
+// A query with no condition in it yet is [ErrEmptyOr]. There is nothing for the
+// condition to be an alternative to, and the filter that would say so —
+// {"$or": [{}, ...]} — matches every document rather than the one thing asked
+// for. Where("a", "=", 1) is what the first condition of a chain is.
+func (q *Query[T]) OrWhere(field, op string, value any) *Query[T] {
+	v, err := whereCond("OrWhere", field, op, value)
+	if err != nil {
+		return q.fail(err)
+	}
+	return q.orInto("OrWhere", bson.M{field: v})
 }
 
 // ID matches the document with this _id.
@@ -242,10 +307,10 @@ func (q *Query[T]) Raw(filter bson.M) *Query[T] {
 	return q
 }
 
-// Or matches documents satisfying any one of the given filters, joined to the
+// AnyOf matches documents satisfying any one of the given filters, joined to the
 // rest of the query with AND:
 //
-//	q.Where("status", "=", "active").Or(
+//	q.Where("status", "=", "active").AnyOf(
 //		bson.M{"role": "admin"},
 //		bson.M{"role": "owner"},
 //	)
@@ -258,7 +323,7 @@ func (q *Query[T]) Raw(filter bson.M) *Query[T] {
 // It is what a compound cursor page is made of, where the sort key is not unique
 // on its own and _id breaks the tie:
 //
-//	q.Or(
+//	q.AnyOf(
 //		bson.M{"created_at": bson.M{"$lt": lastAt}},
 //		bson.M{"created_at": lastAt, "_id": bson.M{"$gt": lastID}},
 //	).Sort("-created_at", "_id").Limit(20)
@@ -274,18 +339,201 @@ func (q *Query[T]) Raw(filter bson.M) *Query[T] {
 // mongo:8, {"$or": [{}]} returns the whole collection — so the query that was
 // meant to narrow widens instead, and it still has a filter as far as
 // [ErrUnfilteredWrite] can tell.
-func (q *Query[T]) Or(filters ...bson.M) *Query[T] {
+func (q *Query[T]) AnyOf(filters ...bson.M) *Query[T] {
 	if len(filters) == 0 {
-		return q.fail(fmt.Errorf("good: Or(): %w", ErrEmptyOr))
+		return q.fail(fmt.Errorf("good: AnyOf(): %w", ErrEmptyOr))
 	}
 	branches := make([]any, len(filters))
 	for i, f := range filters {
 		if len(f) == 0 {
-			return q.fail(fmt.Errorf("good: Or(branch %d): %w", i+1, ErrEmptyOr))
+			return q.fail(fmt.Errorf("good: AnyOf(branch %d): %w", i+1, ErrEmptyOr))
 		}
 		branches[i] = f
 	}
 	return q.Raw(bson.M{"$or": branches})
+}
+
+// WhereGroup builds one bracketed branch in a closure and joins it to the rest
+// of the query with AND. The closure is the pair of brackets:
+//
+//	q.Where("status", "=", "active").
+//		WhereGroup(func(g *good.Query[User]) {
+//			g.Where("name", "contains", term).OrWhere("email", "contains", term)
+//		})
+//	// status = "active" AND (name contains term OR email contains term)
+//	// {"status": "active", "$or": [{"name": ...}, {"email": ...}]}
+//
+// The g handed to the closure is an ordinary [Query] with no collection behind
+// it, so every builder in this package works inside a group and works the same
+// way there: [Query.Where]'s operator table, the string operators that quote
+// their pattern, the blank and $-prefixed field names it refuses, [Query.ID],
+// [Query.Raw], [Query.AnyOf], and the merging that keeps two conditions on one
+// field. That is the whole of what this has over a hand-written branch of
+// [Query.AnyOf], which gets none of them.
+//
+// Groups nest, since the closure's query is a query:
+//
+//	q.WhereGroup(func(g *good.Query[User]) {
+//		g.Where("owner_id", "=", uid).
+//			OrWhereGroup(func(g2 *good.Query[User]) {
+//				g2.Where("role", "=", "admin").Where("team", "=", teamID)
+//			})
+//	})
+//	// owner_id = uid OR (role = "admin" AND team = teamID)
+//
+// What the closure built is folded in key by key, the way [Query.Raw] folds a
+// filter, because the keys of a filter are ANDed by the server already and a
+// group is ANDed into its parent: the two ANDs are one. A key the parent
+// already has is merged rather than replaced — sharing an operator document when
+// it can, going under $and when it cannot — so a group can name a field the
+// query outside it has already named and both conditions are in force.
+//
+// A closure that builds no condition adds nothing, as Raw(bson.M{}) does. An
+// AND with nothing in it leaves the query exactly as it was, so there is nothing
+// to refuse and nothing that could widen the result: a query left with no filter
+// at all is still [ErrUnfilteredWrite] at a write terminal. [Query.OrWhereGroup]
+// is the one that cannot allow it.
+//
+// An error made inside the closure is recorded on this query, so it comes out of
+// [Query.Err] and out of every terminal method like any other build error, and
+// the group contributes nothing. It names the call that was wrong rather than the
+// group: a bad operator inside a group is still a Where to fix.
+//
+// A nil closure is [ErrBadGroup], and so is a group that sets anything but
+// conditions — a [Query.Sort], [Query.Select], [Query.Omit], [Query.Skip],
+// [Query.Limit] or [Query.Page] inside the closure has nowhere to go once the
+// group becomes a filter, and quietly dropping it is what this package exists
+// not to do. Set those on the query that runs, outside the closure.
+func (q *Query[T]) WhereGroup(fn func(g *Query[T])) *Query[T] {
+	g, ok := q.group("WhereGroup", fn)
+	if !ok {
+		return q
+	}
+	// Raw is the AND fold, and it does nothing with an empty group.
+	return q.Raw(g)
+}
+
+// OrWhereGroup builds one bracketed branch in a closure and makes it the
+// alternative to everything built so far, where [Query.WhereGroup] would have
+// joined it with AND:
+//
+//	q.Where("owner_id", "=", uid).
+//		OrWhereGroup(func(g *good.Query[User]) {
+//			g.Where("role", "=", "admin").Where("team", "=", teamID)
+//		})
+//	// owner_id = uid OR (role = "admin" AND team = teamID)
+//	// {"$or": [
+//	//     {"owner_id": uid},
+//	//     {"role": "admin", "team": teamID},
+//	// ]}
+//
+// It is [Query.OrWhere] with a whole branch in place of the one condition, and
+// it follows the same rules: the closure's query is a full [Query] with every
+// check and every operator in it, everything the query already had becomes one
+// side of the OR, everything after is ANDed with the whole, and a second call
+// nests rather than being flattened. [Query.OrWhere] says why, in more words.
+//
+// It is what a group inside a group is for, since [Query.WhereGroup] AND-joins
+// and only this joins with OR:
+//
+//	q.Where("status", "=", "active").
+//		WhereGroup(func(g *good.Query[User]) {
+//			g.Where("owner_id", "=", uid).
+//				OrWhereGroup(func(g2 *good.Query[User]) {
+//					g2.Where("role", "=", "admin").Where("team", "=", teamID)
+//				})
+//		})
+//	// active AND (owner OR (admin AND team))
+//
+// Two things are [ErrEmptyOr] here that are not in WhereGroup, and they are the
+// same mistake from either end: a closure that built no condition, and a query
+// that has no condition yet for the group to be an alternative to. Either would
+// build an $or with an empty branch in it — {"$or": [{}, {...}]} — which the
+// server answers with every document in the collection, so the query meant to
+// widen a little widens to everything. A group built from a request that carried
+// nothing is exactly how that happens.
+//
+// Otherwise the refusals are [Query.WhereGroup]'s: a nil closure is
+// [ErrBadGroup], so is a sort, a projection or a paging call inside the closure,
+// and an error made inside it is recorded on this query and reported by every
+// terminal method.
+func (q *Query[T]) OrWhereGroup(fn func(g *Query[T])) *Query[T] {
+	g, ok := q.group("OrWhereGroup", fn)
+	if !ok {
+		return q
+	}
+	return q.orInto("OrWhereGroup", g)
+}
+
+// group runs a grouping closure and hands back the filter it built, reporting
+// false when the group itself was the mistake — in which case the parent has
+// already been failed and must be left alone.
+//
+// The closure gets a query with no collection, since building conditions never
+// touches the server: a group is a filter, and this is the only thing done with
+// it.
+func (q *Query[T]) group(call string, fn func(g *Query[T])) (bson.M, bool) {
+	if fn == nil {
+		q.fail(fmt.Errorf("good: %s(nil): %w", call, ErrBadGroup))
+		return nil, false
+	}
+
+	g := NewQuery[T]()
+	fn(g)
+
+	// The group's error travels as it was written, so it names the call inside
+	// the closure that went wrong rather than the group, and is wrapped with the
+	// package name once. g.err rather than g.Err(): an unsorted Page is reported
+	// below, as the Page it is, instead of as a sort the group could not have had.
+	if g.err != nil {
+		q.fail(g.err)
+		return nil, false
+	}
+	if extra := g.shaping(); extra != "" {
+		q.fail(fmt.Errorf("good: %s: %s inside a group: %w", call, extra, ErrBadGroup))
+		return nil, false
+	}
+	return g.filter, true
+}
+
+// orInto makes branch the alternative to everything this query has so far,
+// shared by [Query.OrWhere] and [Query.OrWhereGroup].
+//
+// An empty branch, or an empty query to be the alternative to, is [ErrEmptyOr]:
+// {"$or": [{}, ...]} matches every document, so neither means what it looks
+// like. See [Query.OrWhereGroup].
+func (q *Query[T]) orInto(call string, branch bson.M) *Query[T] {
+	if len(branch) == 0 {
+		return q.fail(fmt.Errorf("good: %s: the group built no condition: %w", call, ErrEmptyOr))
+	}
+	if len(q.filter) == 0 {
+		return q.fail(fmt.Errorf("good: %s: nothing to be an alternative to: %w", call, ErrEmptyOr))
+	}
+
+	// The same map, emptied and refilled, rather than a new one: [Query.Filter]
+	// is documented as the query's own map, and a caller holding one from before
+	// this call still holds the filter this query will run.
+	prev := maps.Clone(q.filter)
+	clear(q.filter)
+	q.filter["$or"] = []any{prev, branch}
+	return q
+}
+
+// shaping names the first call made on this query that shapes a result rather
+// than filtering it, or "" when none was. What [Query.WhereGroup] refuses, and
+// what tells findOpts it has options to build.
+func (q *Query[T]) shaping() string {
+	switch {
+	case len(q.sort) > 0:
+		return "Sort"
+	case len(q.proj) > 0:
+		return "Select or Omit"
+	case q.skip > 0:
+		return "Skip"
+	case q.limit > 0:
+		return "Limit"
+	}
+	return ""
 }
 
 // Filter returns the filter as built so far. Log it, assert on it in a test, or
@@ -568,9 +816,7 @@ func (q *Query[T]) findOneOpts() *options.FindOneOptionsBuilder {
 }
 
 // shapes reports whether anything was set that shapes the result.
-func (q *Query[T]) shapes() bool {
-	return len(q.sort) > 0 || len(q.proj) > 0 || q.skip > 0 || q.limit > 0
-}
+func (q *Query[T]) shapes() bool { return q.shaping() != "" }
 
 // ---------------------------------------------------------------------------
 // counting

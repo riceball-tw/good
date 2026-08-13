@@ -62,7 +62,10 @@ users := good.Coll[User](db.Collection("users"))   // embeds *mongo.Collection
 // ── build ─────────────────────────────────────────────────────────────────
 q := users.Query()                          // every document; users.Where(...) is shorthand
 q.Where("age", ">=", 18)                    // ANDs, merges, never drops a condition
-q.Or(bson.M{"role": "admin"}, bson.M{"role": "owner"})   // twice → AND of two ORs
+q.OrWhere("email", "contains", term)        // ORs with everything built so far
+q.WhereGroup(fn); q.OrWhereGroup(fn)        // fn builds one bracketed branch, in
+                                            //   the same builder: ANDed / ORed in
+q.AnyOf(bson.M{"role": "admin"}, bson.M{"role": "owner"})   // twice → AND of two ORs
 q.Raw(bson.M{"$expr": expr})                // unchecked escape hatch, still merged
 q.ID("507f1f77bcf86cd799439011")            // hex string → ObjectID; other types as given
 q.Select("name", "email")                   // or q.Omit("password_hash") — never both
@@ -145,7 +148,7 @@ users.Where("age", "bogus", 1).All(ctx)
 // nil, good: Where("age", "bogus"): unknown operator "bogus"
 ```
 
-17 sentinels, all `errors.Is`-able —
+18 sentinels, all `errors.Is`-able —
 [full table](docs/reference.md#errors). Where the driver already names something, `good` uses its
 name: `One` returns `mongo.ErrNoDocuments`, an empty `InsertAll` returns `mongo.ErrEmptySlice`.
 

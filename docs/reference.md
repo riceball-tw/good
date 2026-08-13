@@ -4,7 +4,7 @@ Per-method semantics. The [cheatsheet in the README](../README.md#the-whole-api)
 API; this is the fine print. Most snippets here have a compiled counterpart in `example_test.go`
 (`go test` runs them), and every behaviour stated is covered by a test.
 
-[Where](#where) · [Or](#or) · [Raw](#raw) · [ID](#id) · [Select / Omit](#select-and-omit) ·
+[Where](#where) · [AnyOf](#anyof) · [Raw](#raw) · [ID](#id) · [Select / Omit](#select-and-omit) ·
 [Sort](#sort) · [Skip / Limit / Page](#skip-limit-and-page) · [Reading](#reading) ·
 [Count / Exists](#count-and-exists) · [Writing](#writing) · [Update builder](#the-update-builder) ·
 [InsertAll / Decode](#insertall-and-decode) · [Inspectors](#inspectors) · [Errors](#errors)
@@ -82,10 +82,10 @@ users.Where("name", "regex", bson.Regex{Pattern: "^a", Options: "i"})   // flags
 Never hand `regex` a value from outside the program.
 [Footgun #16](footguns.md#16-the-search-box-that-was-a-program) is what happens when you do.
 
-## `Or`
+## `AnyOf`
 
 ```go
-users.Where("status", "=", "active").Or(bson.M{"role": "admin"}, bson.M{"role": "owner"})
+users.Where("status", "=", "active").AnyOf(bson.M{"role": "admin"}, bson.M{"role": "owner"})
 // {"status": "active", "$or": [{"role": "admin"}, {"role": "owner"}]}
 ```
 
@@ -97,8 +97,8 @@ are in force.
 
 ```go
 users.Query().
-	Or(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
-	Or(bson.M{"region": "eu"}, bson.M{"region": "us"})
+	AnyOf(bson.M{"role": "admin"}, bson.M{"role": "owner"}).
+	AnyOf(bson.M{"region": "eu"}, bson.M{"region": "us"})
 // (admin or owner) and (eu or us)
 ```
 
@@ -245,11 +245,11 @@ page, err := users.Query().Where("_id", ">", lastID).Sort("_id").Limit(20).All(c
 
 That is the whole of it, which is why there is no `After()` and no page-token type. A compound cursor
 — sort key not unique, so the boundary is "a smaller `created_at`, **or** the same one and a bigger
-`_id`" — is an OR, and `Or` is where it lives:
+`_id`" — is an OR, and `AnyOf` is where it lives:
 
 ```go
 page, err := users.Query().
-	Or(
+	AnyOf(
 		bson.M{"created_at": bson.M{"$lt": last.CreatedAt}},
 		bson.M{"created_at": last.CreatedAt, "_id": bson.M{"$gt": last.ID}},
 	).
@@ -446,7 +446,7 @@ users.Where("age", "bogus", 1).All(ctx)
 | `good.ErrBadOperator` | `Where` got an operator this package does not know |
 | `good.ErrBadPattern` | a string operator got a value that is not a string |
 | `good.ErrBadExists` | the `exists` operator got a value that is not a bool |
-| `good.ErrEmptyOr` | `Or` got no filters, or one with nothing in it |
+| `good.ErrEmptyOr` | `AnyOf` got no filters, or one with nothing in it |
 | `good.ErrEmptyField` | a field name was blank or only spaces |
 | `good.ErrReservedField` | a field name began with `$` |
 | `good.ErrBadID` | `ID` got a string that is not a 24-character hex `ObjectID` |

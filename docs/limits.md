@@ -53,9 +53,9 @@ you use it.
   so `var u good.Update` then `u.Set(...)` needs no constructor.
 - **Nothing is added behind your back.** No soft deletes, no default scopes, no automatic timestamps,
   no operator guessed from a typo.
-- **Two conditions never become one.** `Where`, `Raw` and `Or` merge into what is already there —
+- **Two conditions never become one.** `Where`, `Raw` and `AnyOf` merge into what is already there —
   sharing an operator document when they can, going under `$and` when they cannot. Nothing you asked
-  for is dropped, and a second `Or` is an AND of two ORs rather than a replacement.
+  for is dropped, and a second `AnyOf` is an AND of two ORs rather than a replacement.
 - **A write says no rather than ignoring you.** An option a write command cannot carry is an error,
   not a silent drop, and an empty filter is an error rather than the whole collection.
 - **Caller options win.** Driver options passed to a terminal method are applied last.
