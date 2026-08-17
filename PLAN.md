@@ -30,6 +30,10 @@ slice before it lands. Nothing is copied wholesale; every slice is read, judged,
 Not an ORM. No relations, no migrations, no model lifecycle, no struct-tag-driven behaviour, no
 connection management, no caching, no query result caching.
 
+Batching a join is the one thing an ORM's `with()` does that survives this line, because it needs no
+relation to be declared: `Keys` / `By` / `ByAll` in `join.go` are pure slice functions, and the `in`
+query between them is written by the caller. No metadata, no lazy load, no identity map.
+
 ---
 
 ## Step 0 — repo prep (do before slice 1)

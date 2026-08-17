@@ -1202,3 +1202,83 @@ func ExampleQuery_DeleteOne() {
 	// good: DeleteOne: DeleteOne takes no sort
 	// true
 }
+
+// Keys collects the distinct, non-zero keys of a result set, which is the first
+// half of a join: one "in" query instead of one query per row. A row whose
+// reference is unset contributes nothing to ask for.
+func ExampleKeys() {
+	posts := []Post{
+		{AuthorID: oid(2)},
+		{AuthorID: oid(1)},
+		{AuthorID: oid(2)},
+		{},
+	}
+
+	ids := good.Keys(posts, func(p Post) bson.ObjectID { return p.AuthorID })
+
+	fmt.Println(len(ids))
+	fmt.Println(show(good.NewQuery[User]().Where("_id", "in", ids).Filter()))
+	// Output:
+	// 2
+	// {"_id":{"$in":["000000000000000000000002","000000000000000000000001"]}}
+}
+
+// By is the second half of a belongs-to join: index what came back, then read
+// each parent's document off the map. A reference that resolved to nothing gives
+// the zero value.
+func ExampleBy() {
+	authors := []User{{ID: oid(1), Name: "Ada"}, {ID: oid(2), Name: "Bob"}}
+
+	byID := good.By(authors, func(u User) bson.ObjectID { return u.ID })
+
+	fmt.Println(byID[oid(1)].Name)
+	fmt.Printf("%q\n", byID[oid(9)].Name)
+	// Output:
+	// Ada
+	// ""
+}
+
+// ByAll groups instead of indexing, for a has-many: the foreign key is on the
+// child, so a key holds many rows. Each group keeps the order the query returned
+// them in.
+func ExampleByAll() {
+	comments := []Comment{
+		{PostID: oid(1), Body: "first"},
+		{PostID: oid(2), Body: "only"},
+		{PostID: oid(1), Body: "second"},
+	}
+
+	byPost := good.ByAll(comments, func(c Comment) bson.ObjectID { return c.PostID })
+
+	fmt.Println(bodies(byPost[oid(1)]))
+	fmt.Println(bodies(byPost[oid(2)]))
+	fmt.Println(byPost[oid(9)] == nil)
+	// Output:
+	// [first second]
+	// [only]
+	// true
+}
+
+// The whole join, for any number of posts: two queries, both of them yours. The
+// second is a query like any other, so it takes a projection, and adding a
+// condition to it needs nothing from this package it does not already have.
+func ExampleBy_join() {
+	posts := good.Coll[Post](db.Collection("posts"))
+	users := good.Coll[User](db.Collection("users"))
+
+	found, err := posts.Where("published", "=", true).Sort("-created_at").Page(1, 20).All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	ids := good.Keys(found, func(p Post) bson.ObjectID { return p.AuthorID })
+	authors, err := users.Where("_id", "in", ids).Select("_id", "name").All(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	byID := good.By(authors, func(u User) bson.ObjectID { return u.ID })
+	for i := range found {
+		log.Print(found[i].Title, byID[found[i].AuthorID].Name)
+	}
+}

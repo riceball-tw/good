@@ -38,7 +38,11 @@ Adoption is one line per collection: `users := good.Coll[User](db.Collection("us
   yours.
 - **No indexes, transactions or change streams.** Already on the embedded collection, unchanged.
 - **No schema, no migrations, no relations, no lazy loading, no identity map.** It is a query builder,
-  not an ORM, and that is the ceiling by design.
+  not an ORM, and that is the ceiling by design. What an ORM's `with()` is *for* — one extra query
+  instead of one per row — is [`Keys`, `By` and `ByAll`](reference.md#keys-by-and-byall), three
+  functions over a slice. They declare no relation and issue no query: you write the `in` query
+  yourself, so the join has no metadata to register, nothing to fire lazily inside a template, and no
+  identity map deciding which copy of a document is the real one.
 
 If you need those, you need something else, and this package will not be quietly in your way while
 you use it.
