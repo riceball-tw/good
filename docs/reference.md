@@ -7,7 +7,8 @@ API; this is the fine print. Most snippets here have a compiled counterpart in `
 [Where](#where) · [AnyOf](#anyof) · [Raw](#raw) · [ID](#id) · [Select / Omit](#select-and-omit) ·
 [Sort](#sort) · [Skip / Limit / Page](#skip-limit-and-page) · [Reading](#reading) ·
 [Count / Exists](#count-and-exists) · [Writing](#writing) · [Update builder](#the-update-builder) ·
-[InsertAll / Decode](#insertall-and-decode) · [Inspectors](#inspectors) · [Errors](#errors)
+[InsertAll / Decode](#insertall-and-decode) · [Keys / By / ByAll](#keys-by-and-byall) ·
+[Inspectors](#inspectors) · [Errors](#errors)
 
 ## `Where`
 
@@ -423,6 +424,72 @@ found, err := good.Decode[User](ctx, cur, err)
 nil. A nil cursor with no error is `ErrNilCursor` — the driver returns one or the other, never
 neither, so that pairing is a caller mistake worth reporting rather than reading back as an empty
 match.
+
+## `Keys`, `By` and `ByAll`
+
+Joining without a query per row is three steps, and two of them are already this package:
+
+```go
+posts, err := posts.Where("published", "=", true).Sort("-created_at").Page(1, 20).All(ctx)
+
+ids := good.Keys(posts, func(p Post) bson.ObjectID { return p.AuthorID })  // 1. distinct keys
+authors, err := users.Where("_id", "in", ids).Select("_id", "name").All(ctx)  // 2. one query
+
+byID := good.By(authors, func(u User) bson.ObjectID { return u.ID })       // 3. index and read
+for i := range posts {
+    posts[i].Author = byID[posts[i].AuthorID]
+}
+```
+
+Two queries for any number of rows, and the second one is on screen: it takes a projection, another
+condition, a sort, driver options — everything a query takes, because it is one. Nothing here knows
+that a post has an author, which is what keeps this a batching helper rather than the relations
+[limits](limits.md#not-included-on-purpose) rules out. The eager-loading half of an ORM without the
+registry, the lazy load or the identity map.
+
+`Keys` skips zero keys and duplicates, in first-seen order:
+
+| Rows | `Keys(rows, p.AuthorID)` |
+|---|---|
+| `{2}, {1}, {2}` | `[2, 1]` — asked for once, order stable across runs |
+| `{1}, {}, {2}` | `[1, 2]` — an unset reference is absent, not a key to look up |
+| `{}, {}` or none | `[]` — never nil, and nothing to fetch |
+
+An empty result is the caller's call, not a silent skip: `in` with no values is a legal query that
+matches nothing, so returning early is a round trip saved rather than a correctness fix, and only the
+caller knows whether the rest of the work still matters.
+
+```go
+if len(ids) == 0 {
+    return posts, nil
+}
+```
+
+`By` is for the side that holds one document per key — a belongs-to, or a one-to-one. Two rows
+sharing a key means the last one wins, because a map has room for one and silently keeping either is
+the wrong answer to a question about a one-to-many; that case is `ByAll`. A key that resolved to
+nothing reads back as the zero value of `T`, which is what an unresolved reference should look like.
+
+`ByAll` groups instead, for a has-many, where the foreign key is on the child:
+
+```go
+ids := good.Keys(posts, func(p Post) bson.ObjectID { return p.ID })
+comments, err := comments.Where("post_id", "in", ids).Sort("created_at").All(ctx)
+
+byPost := good.ByAll(comments, func(c Comment) bson.ObjectID { return c.PostID })
+for i := range posts {
+    posts[i].Comments = byPost[posts[i].ID]
+}
+```
+
+Each group keeps the order the rows arrived in, so the child query's `Sort` is the order inside every
+group. A key with no rows is absent rather than an empty slice, so the lookup is a nil slice — it
+ranges and appends like an empty one, and JSON-encodes as `null`. Give the field
+`json:"comments,omitempty"`, or `cmp.Or(group, []Comment{})` when the response must show `[]`, the
+same choice [footgun #2](footguns.md#2-null-in-your-json-response) is about.
+
+Both maps are non-nil, both functions are pure, and neither touches the database or the caller's
+slice: they hand back a map, and the binding loop stays where you can see it.
 
 ## Inspectors
 

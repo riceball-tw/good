@@ -54,7 +54,7 @@ Runnable tour of every method against a real server: `go run ./example` (compose
 
 ## The whole API
 
-Literally. Two types, one builder, one operator table, one error list.
+Literally. Two types, one builder, one operator table, one error list, three slice helpers.
 
 ```go
 users := good.Coll[User](db.Collection("users"))   // embeds *mongo.Collection
@@ -93,6 +93,12 @@ res, err := q.Replace(ctx, doc)   // whole document       or a mongo.Pipeline
 res, err := q.Delete(ctx)         // every match
 res, err := q.DeleteOne(ctx)      // one match, no sort allowed
 res, err := users.InsertAll(ctx, []User{{Name: "Ada"}})   // no []any copy loop
+
+// ── join — two queries for any number of rows, no relations declared ──────
+ids := good.Keys(posts, func(p Post) bson.ObjectID { return p.AuthorID })  // distinct, non-zero
+authors, err := users.Where("_id", "in", ids).Select("_id", "name").All(ctx)
+byID  := good.By(authors, func(u User) bson.ObjectID { return u.ID })      // belongs-to: one per key
+byPost := good.ByAll(comments, func(c Comment) bson.ObjectID { return c.PostID })  // has-many
 
 // ── the Update builder — zero value ready, calls merge ────────────────────
 u := good.Set(bson.M{"status": "active"}).       // $set
@@ -156,7 +162,7 @@ name: `One` returns `mongo.ErrNoDocuments`, an empty `InsertAll` returns `mongo.
 
 ## Read next
 
-- **[18 footguns](docs/footguns.md)** — the driver code that compiles, runs, returns no error, and is
+- **[19 footguns](docs/footguns.md)** — the driver code that compiles, runs, returns no error, and is
   wrong, next to what `good` does instead. This is the whole reason the package exists.
 - **[Reference](docs/reference.md)** — per-method semantics: merging, quoting, upsert rules, what a
   write refuses, deep paging.

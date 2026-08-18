@@ -21,6 +21,13 @@ import (
 // Without GOOD_TEST_URI every test in this file skips.
 func users(t *testing.T) good.Collection[User] {
 	t.Helper()
+	return collection[User](t, t.Name())
+}
+
+// collection is the same, for a test that needs a second document type: a join
+// is two collections, so one named per side.
+func collection[T any](t *testing.T, name string) good.Collection[T] {
+	t.Helper()
 	uri := os.Getenv("GOOD_TEST_URI")
 	if uri == "" {
 		t.Skip("set GOOD_TEST_URI to run integration tests")
@@ -33,11 +40,11 @@ func users(t *testing.T) good.Collection[User] {
 	}
 	t.Cleanup(func() { _ = client.Disconnect(ctx) })
 
-	coll := client.Database("good_test").Collection(t.Name())
+	coll := client.Database("good_test").Collection(name)
 	if err := coll.Drop(ctx); err != nil {
 		t.Fatalf("drop: %v", err)
 	}
-	return good.Coll[User](coll)
+	return good.Coll[T](coll)
 }
 
 func seed(t *testing.T, c good.Collection[User]) {
@@ -1357,4 +1364,84 @@ func TestIntegrationCompoundCursorPageWalksEveryDocumentOnce(t *testing.T) {
 
 	// Descending by age, ties in insertion order, every document exactly once.
 	eq(t, walked, []string{"Dan", "Eve", "Ada", "Bob", "Cleo"})
+}
+
+// TestIntegrationJoin walks both shapes of a join against a real server: the
+// foreign key on the parent (Post.AuthorID, resolved with By) and on the child
+// (Comment.PostID, resolved with ByAll). Three collections, three queries, for
+// any number of rows.
+func TestIntegrationJoin(t *testing.T) {
+	ctx := context.Background()
+	postsC := collection[Post](t, t.Name()+".posts")
+	usersC := collection[User](t, t.Name()+".users")
+	commentsC := collection[Comment](t, t.Name()+".comments")
+
+	ada, bob := oid(1), oid(2)
+	if _, err := usersC.InsertAll(ctx, []User{
+		{ID: ada, Name: "Ada", Email: "ada@example.com"},
+		{ID: bob, Name: "Bob", Email: "bob@example.com"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Two of Ada's, one of Bob's, and one whose author reference was never set.
+	if _, err := postsC.InsertAll(ctx, []Post{
+		{ID: oid(11), AuthorID: ada, Title: "a"},
+		{ID: oid(12), AuthorID: bob, Title: "b"},
+		{ID: oid(13), AuthorID: ada, Title: "c"},
+		{ID: oid(14), Title: "d"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := commentsC.InsertAll(ctx, []Comment{
+		{PostID: oid(11), Body: "one"},
+		{PostID: oid(12), Body: "two"},
+		{PostID: oid(11), Body: "three"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	posts, err := postsC.Query().Sort("title").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, len(posts), 4)
+
+	// Belongs-to: three posts share two authors, and the fourth asks for none,
+	// so one query fetches two documents.
+	authorIDs := good.Keys(posts, func(p Post) bson.ObjectID { return p.AuthorID })
+	eq(t, authorIDs, []bson.ObjectID{ada, bob})
+
+	authors, err := usersC.Where("_id", "in", authorIDs).Select("_id", "name").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eq(t, len(authors), 2)
+
+	byID := good.By(authors, func(u User) bson.ObjectID { return u.ID })
+	var authorOf []string
+	for _, p := range posts {
+		authorOf = append(authorOf, p.Title+":"+byID[p.AuthorID].Name)
+	}
+	// The post with no author reference resolves to the zero User, not to
+	// whichever document the server happened to return first.
+	eq(t, authorOf, []string{"a:Ada", "b:Bob", "c:Ada", "d:"})
+
+	// Select really did project: an unasked-for field is empty, so the join does
+	// not drag the whole document over just because it is a join.
+	eq(t, byID[ada].Email, "")
+
+	// Has-many: the key is on the child, so one query fetches every comment of
+	// every post on the page, and ByAll keeps the query's own order per group.
+	postIDs := good.Keys(posts, func(p Post) bson.ObjectID { return p.ID })
+	comments, err := commentsC.Where("post_id", "in", postIDs).Sort("body").All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	byPost := good.ByAll(comments, func(c Comment) bson.ObjectID { return c.PostID })
+	eq(t, bodies(byPost[oid(11)]), []string{"one", "three"})
+	eq(t, bodies(byPost[oid(12)]), []string{"two"})
+	eq(t, byPost[oid(13)], []Comment(nil))
 }

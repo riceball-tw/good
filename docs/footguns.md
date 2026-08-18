@@ -1,10 +1,11 @@
-# 18 footguns, and what `good` does instead
+# 19 footguns, and what `good` does instead
 
 Every one of these compiles, runs, and returns no error with the raw driver. Each entry is the bug,
 then the same thing in `good`.
 
 Jump: [filters](#filters) · [reads](#reads) · [projections--sorting](#projections--sorting) ·
-[paging--ids](#paging--ids) · [writes](#writes) · [counting--search](#counting--search)
+[paging--ids](#paging--ids) · [writes](#writes) · [counting--search](#counting--search) ·
+[joins](#joins)
 
 ## Filters
 
@@ -330,6 +331,38 @@ users.Where("name", "regex", pat)       // raw, yours, never from input
 
 Spelled differently on purpose. `contains`, `starts with`, `ends with` and `like` quote what you give
 them; `regex` adds nothing at all, not even the `i` flag.
+
+## Joins
+
+### 19. The query per row that never looked slow in testing
+
+The loop is the obvious way to write it, and it is correct: right answer, no error, three rows in the
+test fixture and three round trips nobody notices.
+
+```go
+for i, p := range posts {
+    posts[i].Author, _ = users.Query().ID(p.AuthorID).One(ctx)   // 1 + N queries
+}
+```
+
+A page of 20 is 21 queries; a report over 5,000 rows is 5,001, each one a network round trip, and the
+endpoint that was fine for a year gets slow the month the collection grows. Nothing in the code says
+so — the bug is the shape, not the call, so no error and no test result points at it.
+
+```go
+ids := good.Keys(posts, func(p Post) bson.ObjectID { return p.AuthorID })
+authors, err := users.Where("_id", "in", ids).Select("_id", "name").All(ctx)
+byID := good.By(authors, func(u User) bson.ObjectID { return u.ID })
+for i := range posts {
+    posts[i].Author = byID[posts[i].AuthorID]
+}
+```
+
+Two queries for any number of rows. `Keys` asks for each key once and leaves the unset ones out, `By`
+indexes what came back, and the `in` query stays yours: projected, sortable, inspectable. Use `ByAll`
+when the key is on the child and one parent has many, and see
+[Keys / By / ByAll](reference.md#keys-by-and-byall) for the rest. It is not a relation and there is
+nothing to declare — which is also why nothing here can fire a query behind your back later.
 
 [skip]: https://www.mongodb.com/docs/manual/reference/method/cursor.skip/
 [cmp]: https://www.mongodb.com/docs/manual/reference/bson-type-comparison-order/
